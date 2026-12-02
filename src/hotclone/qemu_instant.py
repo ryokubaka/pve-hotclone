@@ -117,6 +117,7 @@ def _prepare(plan: ClonePlan) -> list[PreparedClone]:
     prepared: list[PreparedClone] = []
     for target in plan.targets:
         created_paths: list[Path] = []
+        pool_added = False
         try:
             source_config = pveconfig.read_config(target.source_vmid)
             source_volumes: dict[str, str] = {}
@@ -176,6 +177,9 @@ def _prepare(plan: ClonePlan) -> list[PreparedClone]:
                 target.source_vmid, target, target_volumes
             )
             pveconfig.write_config(target.target_vmid, target_config)
+            if target.pool:
+                proxmox.pool_add(target.pool, target.target_vmid)
+                pool_added = True
 
             prepared.append(
                 PreparedClone(
@@ -194,6 +198,8 @@ def _prepare(plan: ClonePlan) -> list[PreparedClone]:
                 )
             )
         except Exception:
+            if pool_added and target.pool:
+                proxmox.pool_remove(target.pool, target.target_vmid)
             for path in created_paths:
                 try:
                     path.unlink()

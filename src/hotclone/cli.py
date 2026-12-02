@@ -60,6 +60,7 @@ def _parser() -> argparse.ArgumentParser:
     plan.add_argument("--bridge", help="override every target NIC bridge")
     plan.add_argument("--tag", type=int, help="override every target NIC VLAN tag")
     plan.add_argument("--description", help="override every target description")
+    plan.add_argument("--pool", help="Proxmox pool for every target")
     plan.add_argument("--keep-macs", action="store_true", help="copy source MACs instead of generating new ones")
     plan.add_argument("--json", action="store_true", help="print the plan JSON instead of the path")
 
@@ -118,6 +119,7 @@ def _cmd_plan(args: argparse.Namespace) -> int:
         bridge=args.bridge,
         tag=args.tag,
         description=args.description,
+        pool=args.pool,
         keep_macs=args.keep_macs,
     )
     plan.save(args.out)

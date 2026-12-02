@@ -265,6 +265,25 @@ def guest_set_time(vmid: int) -> tuple[bool, str]:
         return False, detail
 
 
+def pool_exists(pool: str) -> bool:
+    proc = run(
+        ["pvesh", "get", f"/pools/{pool}", "--output-format", "json"],
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+def pool_add(pool: str, vmid: int) -> None:
+    run(["pvesh", "set", f"/pools/{pool}", "--vms", str(vmid)])
+
+
+def pool_remove(pool: str, vmid: int) -> None:
+    run(
+        ["pvesh", "set", f"/pools/{pool}", "--vms", str(vmid), "--delete", "1"],
+        check=False,
+    )
+
+
 def qm_clone(
     source_vmid: int,
     target_vmid: int,

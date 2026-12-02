@@ -102,6 +102,8 @@ def validate_plan_for_host(plan: ClonePlan, check: HostCheck) -> list[str]:
 
     warnings: list[str] = []
     for target in plan.targets:
+        if target.pool and not proxmox.pool_exists(target.pool):
+            raise HostError(f"pool {target.pool!r} does not exist")
         if proxmox.vm_status(target.target_vmid) != "missing":
             raise ValidationError(
                 f"target VMID {target.target_vmid} already exists; destroy it or pick another"

@@ -222,6 +222,7 @@ def build_plan(
     bridge: str | None = None,
     tag: int | None = None,
     description: str | None = None,
+    pool: str | None = None,
     keep_macs: bool = False,
 ) -> ClonePlan:
     """Build a plan from source VM configs.
@@ -272,6 +273,7 @@ def build_plan(
                 target_vmid=target_vmid,
                 name=name,
                 description=description if description is not None else config.get("description", ""),
+                pool=pool,
                 net=nics,
             )
         )

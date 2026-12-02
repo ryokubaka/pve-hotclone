@@ -5,7 +5,7 @@
 ```
 hotclone version
 hotclone check [--json]
-hotclone plan --source 111,112,113 --target 201,202,203 [--out plan.json] [--keep-macs]
+hotclone plan --source 111,112,113 --target 201,202,203 [--out plan.json] [--pool ludus-user2] [--keep-macs]
 hotclone clone --plan plan.json [--mode baseline|instant] [--dry-run]
 hotclone cleanup --vmid 201,202,203 [--force]
 ```
@@ -66,6 +66,10 @@ Rules:
 By default it generates a fresh MAC address for every target NIC. Use
 `--keep-macs` to copy the source MACs. The user can edit the JSON before
 `hotclone clone`.
+
+`pool` is optional. When set, the target is added to that Proxmox pool; the pool
+must already exist. Ludus uses a per-range pool, so set it when cloning for a
+Ludus range.
 
 ## Proxmox API
 

@@ -147,5 +147,28 @@ class BuildPlanTests(unittest.TestCase):
         self.assertRegex(plan.targets[0].net[0].mac or "", MAC_PATTERN)
 
 
+    def test_build_plan_sets_pool(self):
+        config = {
+            "name": "source-DC01",
+            "net0": "virtio=BC:24:11:AA:BB:CC,bridge=vmbr1001,tag=10",
+        }
+        with mock.patch.object(plan_mod.proxmox, "vm_config", return_value=config):
+            plan = plan_mod.build_plan(
+                [111],
+                [201],
+                node="ludus",
+                storage="local",
+                mode="instant",
+                pool="hotclone-range2",
+            )
+        self.assertEqual(plan.targets[0].pool, "hotclone-range2")
+
+    def test_invalid_pool(self):
+        data = valid_plan_dict()
+        data["targets"][0]["pool"] = "bad pool"
+        with self.assertRaises(ValidationError):
+            plan_mod.ClonePlan.from_dict(data)
+
+
 if __name__ == "__main__":
     unittest.main()
