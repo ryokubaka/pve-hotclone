@@ -60,7 +60,9 @@ Rules:
 - `storage` must be a snapshot-capable backend.
 - `net` entries replace the source NICs in order. Omitted NICs are copied.
 - `name` must be a valid Proxmox VM name.
-- `description` is passed through as-is.
+- `description` is passed through as-is. It is written as a Proxmox comment line
+  with the same URL encoding Proxmox uses, so the API and Ludus' dynamic
+  inventory see the decoded text.
 
 `hotclone plan` reads the source configs and fills in source-derived defaults.
 By default it generates a fresh MAC address for every target NIC. Use

@@ -12,6 +12,7 @@ import subprocess
 import time
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import unquote
 
 from hotclone.errors import HostError
 
@@ -155,7 +156,11 @@ def vm_config(vmid: int) -> dict[str, str]:
         key, sep, value = line.partition(": ")
         if not sep:
             continue
-        config[key.strip()] = value.strip()
+        key = key.strip()
+        value = value.strip()
+        if key == "description":
+            value = unquote(value)
+        config[key] = value
     return config
 
 

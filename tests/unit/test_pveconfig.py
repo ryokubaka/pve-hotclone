@@ -71,6 +71,26 @@ class TargetConfigTests(unittest.TestCase):
             text,
         )
 
+    def test_description_round_trip(self):
+        description = '{ "groups": ["hcclone", "hcclone_router"] }'
+        pveconfig.write_config(201, {"name": "target", "description": description})
+
+        raw = (self.config_dir / "201.conf").read_text(encoding="utf-8")
+        self.assertTrue(raw.startswith("#"))
+        self.assertIn("%3A", raw)
+        self.assertNotIn("description:", raw)
+        self.assertEqual(pveconfig.read_description(201), description)
+
+    def test_target_config_keeps_source_description(self):
+        (self.config_dir / "111.conf").write_text(
+            '#{ "groups"%3A ["source", "source_router"] }\nagent: 1\n',
+            encoding="utf-8",
+        )
+        target = CloneTarget(source_vmid=111, target_vmid=201, name="target")
+        config = pveconfig.build_target_config(111, target, {})
+
+        self.assertEqual(config["description"], '{ "groups": ["source", "source_router"] }')
+
 
 if __name__ == "__main__":
     unittest.main()

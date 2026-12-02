@@ -27,3 +27,4 @@ Each bullet uses a single tag:
 - [Add] **Guest clock sync** — after resume, the target clock is set through the QEMU guest agent socket.
 - [Fix] **Source config rewrite** — line-based edit preserves comments and `[PENDING]` entries.
 - [Fix] **Non-volume disks** — target configs preserve entries such as `ide2: none,media=cdrom`.
+- [Fix] **VM descriptions** — descriptions are decoded when read and written as Proxmox comment lines, so cloned VMs keep the range group tags that Ludus' dynamic inventory uses.

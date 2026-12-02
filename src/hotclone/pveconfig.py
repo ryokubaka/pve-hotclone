@@ -13,6 +13,7 @@ import re
 import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from hotclone.errors import HostError, ValidationError
 from hotclone.plan import CloneTarget
@@ -63,10 +64,60 @@ def read_config(vmid: int) -> dict[str, str]:
     return config
 
 
-def write_config(vmid: int, config: dict[str, str]) -> None:
-    """Write a VM config atomically, preserving ownership and mode."""
+def encode_text(text: str) -> str:
+    """Encode a VM description the way Proxmox stores it.
+
+    Proxmox keeps the description in ``#`` comment lines and encodes control
+    characters, non-ASCII bytes, ``:`` and ``%`` (see PVE::Tools::encode_text).
+    """
+    out: list[str] = []
+    for ch in text:
+        code = ord(ch)
+        if code < 0x20 or code > 0x7E or ch in ":%%":
+            for byte in ch.encode("utf-8"):
+                out.append(f"%{byte:02X}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def decode_text(text: str) -> str:
+    return unquote(text)
+
+
+def read_description(vmid: int) -> str:
+    """Return the VM description stored in the config's comment lines."""
     path = config_path(vmid)
-    lines = [f"{key}: {value}" for key, value in config.items()]
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise HostError(f"cannot read VM {vmid} config {path}: {exc}") from exc
+
+    parts: list[str] = []
+    for line in text.splitlines():
+        if line.startswith(SECTION_PREFIX):
+            break
+        if line.startswith(COMMENT_PREFIX):
+            parts.append(decode_text(line[1:]))
+    return "\n".join(parts).rstrip()
+
+
+def write_config(vmid: int, config: dict[str, str]) -> None:
+    """Write a VM config atomically, preserving ownership and mode.
+
+    The description is written as Proxmox comment lines so the API returns the
+    decoded text and the dynamic inventory can read the VM's range groups.
+    """
+    path = config_path(vmid)
+    description = config.get("description")
+    lines: list[str] = []
+    if description:
+        for line in description.split("\n"):
+            lines.append(f"{COMMENT_PREFIX}{encode_text(line)}")
+    for key, value in config.items():
+        if key == "description":
+            continue
+        lines.append(f"{key}: {value}")
     _write_text(path, "\n".join(lines) + "\n")
 
 
@@ -126,8 +177,9 @@ def build_target_config(
         out[key] = value
 
     out["name"] = target.name
-    if target.description:
-        out["description"] = target.description
+    description = target.description or read_description(source_vmid)
+    if description:
+        out["description"] = description
     else:
         out.pop("description", None)
     if target.onboot is not None:
