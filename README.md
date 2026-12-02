@@ -9,7 +9,7 @@ VMIDs on one Proxmox node.
 
 ## Status
 
-`v0.1.0` is in development and the live-clone path is implemented.
+`v0.1.0` is implemented and validated on a GOAD-Mini source.
 
 - Target: Proxmox VE 9.x, QEMU 11.x.
 - Storage: directory storage with qcow2.
@@ -48,7 +48,9 @@ stays running and holds its own RAM.
 
 On the test host (2 GB RAM test VM, QEMU 11.0.0, Proxmox 9.2.3) the source pause
 was about 25 ms, the disk freeze about 5 ms, and the complete clone was ready in
-about 3 seconds. The pre-copy migration time grows with source RAM.
+about 3 seconds. The four-VM GOAD-Mini set cloned in about 57 seconds; a
+baseline `qm clone` of the same set took about 5m20s. The pre-copy migration time
+grows with source RAM.
 
 ## Requirements
 

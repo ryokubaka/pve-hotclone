@@ -5,9 +5,13 @@
 ```
 hotclone version
 hotclone check [--json]
-hotclone plan --source 111,112,113 --target 201,202,203 [--out plan.json] [--pool ludus-user2] [--keep-macs]
-hotclone clone --plan plan.json [--mode baseline|instant] [--dry-run]
-hotclone cleanup --vmid 201,202,203 [--force]
+hotclone plan --source 111,112,113 --target 201,202,203 [--out plan.json]
+               [--mode baseline|instant] [--storage local] [--node ludus]
+               [--name-prefix PREFIX] [--name-suffix SUFFIX]
+               [--bridge vmbr1002] [--tag 10] [--description TEXT]
+               [--pool ludus-user2] [--keep-macs] [--json]
+hotclone clone --plan plan.json [--mode baseline|instant] [--dry-run] [--json]
+hotclone cleanup --vmid 201,202,203 [--force] [--json]
 ```
 
 Exit codes:

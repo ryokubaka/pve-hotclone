@@ -72,7 +72,7 @@ def clone_set(plan: ClonePlan) -> list[Any]:
     started_at = time.monotonic()
     prepared: list[PreparedClone] = []
     try:
-        prepared = _prepare(plan)
+        _prepare(plan, prepared)
         _start_targets(prepared)
         _start_migrations(prepared)
         _wait_for_pre_switchover(prepared)
@@ -113,8 +113,12 @@ def clone_set(plan: ClonePlan) -> list[Any]:
     return results
 
 
-def _prepare(plan: ClonePlan) -> list[PreparedClone]:
-    prepared: list[PreparedClone] = []
+def _prepare(plan: ClonePlan, prepared: list[PreparedClone]) -> None:
+    """Prepare every target, appending partial progress to ``prepared``.
+
+    The caller passes the list so a failure part-way through preparation still
+    leaves the already-prepared targets visible to the rollback path.
+    """
     for target in plan.targets:
         created_paths: list[Path] = []
         pool_added = False
@@ -209,7 +213,6 @@ def _prepare(plan: ClonePlan) -> list[PreparedClone]:
             if config_path.exists():
                 config_path.unlink()
             raise
-    return prepared
 
 
 def _start_targets(prepared: list[PreparedClone]) -> None:

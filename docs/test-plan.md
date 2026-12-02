@@ -62,8 +62,12 @@ for a 2 GB test VM.
 
 1. Create the target Ludus range.
 2. Set the same GOAD-Mini config with the target range ID.
-3. Run only `network,assign-ip,dns-rewrites`.
-4. Verify the target IP plan, router, firewall, and AD login.
+3. Reboot Linux clones once so their guest MAC matches the clone plan; Ludus'
+   Linux `assign-ip` matches interfaces by that MAC.
+4. Set AD DNS in the range config: the DC uses itself (`127.0.0.1`) and domain
+   members use the DC. The default router DNS does not resolve AD SRV records.
+5. Run only `network,assign-ip,dns-rewrites`.
+6. Verify the target IP plan, router, firewall, and AD login.
 
 This is the deployment methodology test: the plugin supplies the configured
 VMs, Ludus supplies the per-range network identity.
@@ -93,6 +97,12 @@ Compare with a normal GOAD-Mini deploy.
 
 Every failure must leave the source running and no partial targets. If a source
 disk was frozen, the source config must point at its new overlay.
+
+Tested on the GOAD-Mini host: a five-target instant plan with a file placed at
+the fifth target's image directory (`/var/lib/vz/images/315`) makes preparation
+fail after the first four targets are prepared. The rollback removed all four
+partial targets, left the `hcclone` pool unchanged, and left every source
+running.
 
 ## Phase 7: API and installation
 
