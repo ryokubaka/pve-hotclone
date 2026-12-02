@@ -1,0 +1,133 @@
+# Architecture
+
+## Components
+
+```
+CLI / Proxmox API
+        │
+        ▼
+hotclone orchestrator (Python)
+        │
+        ├─ plan validation and target overrides
+        ├─ QMP client (migration, external snapshots)
+        ├─ QGA client (guest clock)
+        ├─ incoming-migration helper (Perl)
+        ├─ source config rewrite
+        └─ cleanup and rollback
+        │
+        ▼
+Proxmox host
+        ├─ QEMU 11 live migration
+        ├─ PVE::API2::HotClone (API surface)
+        └─ qm / pvesh / qemu-img (baseline and inspection)
+```
+
+The CLI and the Proxmox API module are thin. The orchestrator owns the
+transaction. No QEMU patch is required: the clone is built from standard QEMU
+migration and external qcow2 snapshots.
+
+## Live-clone sequence
+
+The clone is built from two primitives:
+
+1. **RAM and device state**: a QEMU live migration with
+   `pause-before-switchover`. The source pre-copies memory while it runs, then
+   pauses for the final switchover.
+2. **Disk freeze**: an external qcow2 snapshot via QMP
+   `blockdev-snapshot-sync` on the source's qcow2 child node. The active disk is
+   frozen and becomes the target's backing file; the source continues on a new
+   overlay.
+
+The target is started by `scripts/hotclone-start-incoming.pl`, which calls
+`PVE::QemuServer::vm_start` with `statefile => 'unix'` and `type => 'secure'`.
+QEMU listens on `/run/qemu-server/<target>.migrate` instead of booting a guest.
+
+The orchestrator:
+
+1. validates the plan and writes a target config whose disks are overlays
+   backed by the source's current disks;
+2. starts every target in incoming mode;
+3. starts every source migration with `pause-before-switchover`;
+4. waits until **every** source in the set has reached `pre-switchover`;
+5. freezes every source disk with `blockdev-snapshot-sync`;
+6. continues every migration and waits for completion;
+7. rewrites each source config to its new overlay;
+8. resumes the sources and targets;
+9. sets the target guest clock through the QGA socket.
+
+Freezing all disks only after every source is paused is the atomicity barrier.
+It prevents one source from continuing to write while another source's disk is
+being frozen. Sources reach `pre-switchover` at slightly different times; the
+barrier bounds the skew to that interval.
+
+## Disk handling
+
+- The target disk is a sibling qcow2 overlay whose backing file is the source's
+  frozen disk.
+- The source is rewritten to a new overlay whose backing file is the frozen
+  disk. Source and target then diverge independently.
+- The source config rewrite is a line edit that preserves comments, `[PENDING]`
+  entries, and keys hotclone does not understand.
+- The source config is rewritten after `migrate-continue`, outside the guest's
+  paused window.
+- Non-volume disk entries such as `ide2: none,media=cdrom` are preserved in the
+  target config.
+- `v0.1.0` supports qcow2 VM disks. EFI and TPM state disks are out of scope.
+
+For v0.1.0 the backend is directory storage with qcow2. The storage interface is
+explicit so LVM-thin, ZFS, and Ceph can be added without changing the
+orchestrator.
+
+## Target identity
+
+The orchestrator rewrites:
+
+- VMID
+- Proxmox name
+- description (Ludus stores `ansible_groups` there)
+- pool and tags
+- NIC bridge, VLAN tag, and MAC
+- SMBIOS UUID and VM generation ID
+
+The guest hostname and IP are not changed by the plugin. Ludus owns those. The
+clone starts with the source's IP; the target range's `assign-ip` step sets the
+real IP. The guest agent works over virtio-serial, so it is reachable even before
+the NIC is on the target network.
+
+## Clock
+
+After resume, the orchestrator connects to the target's QEMU guest agent socket
+(`/var/run/qemu-server/<vmid>.qga`) and calls `guest-set-time`. A clone with a
+stale clock is not ready: Windows domain logins fail when clocks differ by more
+than five minutes. Some Linux guests lack `/sbin/hwclock`; the agent still sets
+the system clock, so that error is treated as benign.
+
+## Failure handling
+
+If any step fails, the orchestrator:
+
+- cancels any migration that has not completed;
+- rewrites any source config whose disk was already frozen;
+- resumes every paused source;
+- stops and destroys every partial target.
+
+The source's active block node changes at the freeze. The config rewrite is
+therefore required even when the clone fails, or a later source restart would
+fall back to the frozen backing file.
+
+## Security
+
+- The CLI runs as root on the Proxmox node.
+- The Proxmox API module uses the caller's Proxmox permissions.
+- Every VMID, storage, bridge, tag, and name is validated before use.
+- No shell strings; argument lists only.
+- The orchestrator never prints secrets.
+
+## What this does not do
+
+- It does not create a Ludus range.
+- It does not set the target guest IP or hostname.
+- It does not configure the range router or firewall.
+- It does not manage warm sources or decide when to rebuild them.
+
+Those belong to LUX and Ludus. The plugin only clones VMIDs.

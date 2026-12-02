@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "node": "ludus",
+  "atomic": true,
+  "mode": "baseline",
+  "storage": "local",
+  "targets": [
+    {
+      "source_vmid": 111,
+      "target_vmid": 201,
+      "name": "hotclone-GOAD-DC01",
+      "description": "{ \"groups\": [\"hotclone-GOAD\"] }",
+      "storage": "local",
+      "net": [
+        {
+          "model": "virtio",
+          "bridge": "vmbr1002",
+          "tag": 10,
+          "mac": "BC:24:11:00:00:01"
+        }
+      ],
+      "onboot": 0
+    }
+  ]
+}

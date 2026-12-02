@@ -1,0 +1,295 @@
+"""Clone orchestration and host checks."""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+from hotclone import proxmox, storage
+from hotclone.errors import CleanupError, CloneError, HostError, ValidationError
+from hotclone.plan import ClonePlan, NetOverride
+
+
+@dataclass
+class CloneResult:
+    target_vmid: int
+    source_vmid: int
+    name: str
+    ok: bool
+    elapsed_ms: int
+    error: str | None = None
+    timings: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "target_vmid": self.target_vmid,
+            "source_vmid": self.source_vmid,
+            "name": self.name,
+            "ok": self.ok,
+            "elapsed_ms": self.elapsed_ms,
+            "error": self.error,
+            "timings": self.timings,
+        }
+
+
+@dataclass
+class HostCheck:
+    ok: bool
+    node: str
+    proxmox_version: str
+    qemu_version: str
+    instant_available: bool
+    storage: list[dict[str, Any]] = field(default_factory=list)
+    vms: list[dict[str, Any]] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "node": self.node,
+            "proxmox_version": self.proxmox_version,
+            "qemu_version": self.qemu_version,
+            "instant_available": self.instant_available,
+            "storage": self.storage,
+            "vms": self.vms,
+            "warnings": self.warnings,
+        }
+
+
+def check_host() -> HostCheck:
+    node = proxmox.node_name()
+    pve = proxmox.pveversion()
+    qemu = proxmox.qemu_version()
+    warnings: list[str] = []
+
+    pve_major = _major_version(pve, "pve-manager/")
+    qemu_major = _major_version(qemu, "QEMU emulator version ")
+    if pve_major != 9:
+        warnings.append(f"Proxmox {pve} is not 9.x; v0.1.0 targets 9.x")
+    if qemu_major != 11:
+        warnings.append(f"{qemu} is not QEMU 11.x; v0.1.0 targets 11.x")
+
+    storage_rows = [info.to_dict() for info in storage.all_storage()]
+    for row in storage_rows:
+        if not row["supported"]:
+            warnings.append(
+                f"storage {row['name']} is {row['type']}; v0.1.0 supports directory storage"
+            )
+
+    return HostCheck(
+        ok=pve_major == 9 and qemu_major == 11,
+        node=node,
+        proxmox_version=pve,
+        qemu_version=qemu,
+        instant_available=storage.instant_available(),
+        storage=storage_rows,
+        vms=proxmox.list_vms(),
+        warnings=warnings,
+    )
+
+
+def validate_plan_for_host(plan: ClonePlan, check: HostCheck) -> list[str]:
+    plan.validate()
+    if plan.node != check.node:
+        raise HostError(f"plan node {plan.node!r} does not match host node {check.node!r}")
+
+    cluster_nodes = {
+        int(vm.get("vmid") or 0): str(vm.get("node") or "")
+        for vm in proxmox.cluster_vms()
+        if vm.get("vmid")
+    }
+
+    warnings: list[str] = []
+    for target in plan.targets:
+        if proxmox.vm_status(target.target_vmid) != "missing":
+            raise ValidationError(
+                f"target VMID {target.target_vmid} already exists; destroy it or pick another"
+            )
+        if proxmox.vm_status(target.source_vmid) != "running":
+            raise HostError(f"source VM {target.source_vmid} is not running")
+        config = proxmox.vm_config(target.source_vmid)
+        if proxmox.vm_is_template(config):
+            raise HostError(f"source VM {target.source_vmid} is a template, not a running VM")
+        source_node = cluster_nodes.get(target.source_vmid)
+        if source_node and source_node != plan.node:
+            raise HostError(
+                f"source VM {target.source_vmid} is on node {source_node}, plan node is {plan.node}"
+            )
+        for disk in proxmox.disk_info(config):
+            fmt = disk.get("format", "unknown")
+            if fmt not in {"qcow2", "raw", "unknown"}:
+                raise HostError(
+                    f"source VM {target.source_vmid} disk {disk['key']} is {fmt}; "
+                    "v0.1.0 expects qcow2"
+                )
+            if fmt == "unknown":
+                warnings.append(
+                    f"source VM {target.source_vmid} disk {disk['key']} format could not be read"
+                )
+
+    warnings += storage.validate_plan_storage(
+        plan, require_instant=plan.mode == "instant"
+    )
+    return warnings
+
+
+def clone_baseline(plan: ClonePlan, dry_run: bool = False) -> list[CloneResult]:
+    """Clone with `qm clone` and start. This is the orchestration baseline."""
+    check = check_host()
+    warnings = validate_plan_for_host(plan, check)
+    if warnings:
+        for warning in warnings:
+            print(f"warning: {warning}")
+
+    results: list[CloneResult] = []
+    created: list[int] = []
+
+    try:
+        for target in plan.targets:
+            started = time.monotonic()
+            if dry_run:
+                results.append(
+                    CloneResult(
+                        target_vmid=target.target_vmid,
+                        source_vmid=target.source_vmid,
+                        name=target.name,
+                        ok=True,
+                        elapsed_ms=0,
+                    )
+                )
+                continue
+
+            target_storage = target.storage or plan.storage
+            proxmox.qm_clone(
+                target.source_vmid,
+                target.target_vmid,
+                target.name,
+                target_storage,
+                target.pool,
+            )
+            created.append(target.target_vmid)
+
+            options: dict[str, Any] = {}
+            if target.description:
+                options["description"] = target.description
+            if target.onboot is not None:
+                options["onboot"] = target.onboot
+            for index, nic in enumerate(target.net):
+                options[f"net{index}"] = _net_value(nic)
+            if options:
+                proxmox.qm_set(target.target_vmid, **options)
+
+            proxmox.qm_start(target.target_vmid)
+
+            source_config = proxmox.vm_config(target.source_vmid)
+            if proxmox.guest_agent_enabled(source_config):
+                ok, detail = proxmox.guest_set_time(target.target_vmid)
+                if not ok:
+                    print(f"warning: clock sync failed for {target.target_vmid}: {detail}")
+
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            results.append(
+                CloneResult(
+                    target_vmid=target.target_vmid,
+                    source_vmid=target.source_vmid,
+                    name=target.name,
+                    ok=True,
+                    elapsed_ms=elapsed_ms,
+                )
+            )
+    except Exception as exc:
+        for vmid in reversed(created):
+            try:
+                if proxmox.vm_is_running(vmid):
+                    proxmox.qm_stop(vmid)
+                proxmox.qm_destroy(vmid)
+            except Exception as cleanup_exc:  # noqa: BLE001 - best effort
+                print(f"warning: cleanup of {vmid} failed: {cleanup_exc}")
+        raise CloneError(str(exc)) from exc
+
+    return results
+
+
+def clone_instant(plan: ClonePlan, dry_run: bool = False) -> list[CloneResult]:
+    """Clone from the running source without a guest boot.
+
+    Uses QEMU live migration with pause-before-switchover plus external qcow2
+    snapshots taken at the pause. See hotclone.qemu_instant.
+    """
+    check = check_host()
+    warnings = validate_plan_for_host(plan, check)
+    if warnings:
+        for warning in warnings:
+            print(f"warning: {warning}")
+
+    if dry_run:
+        return [
+            CloneResult(
+                target_vmid=target.target_vmid,
+                source_vmid=target.source_vmid,
+                name=target.name,
+                ok=True,
+                elapsed_ms=0,
+            )
+            for target in plan.targets
+        ]
+
+    try:
+        from hotclone.qemu_instant import clone_set
+    except ImportError as exc:
+        raise CloneError(
+            "instant mode is not available in this build; use --mode baseline"
+        ) from exc
+
+    return clone_set(plan)
+
+
+def cleanup(vmids: list[int], force: bool = False) -> list[dict[str, Any]]:
+    results: list[dict[str, Any]] = []
+    errors: list[str] = []
+    for vmid in vmids:
+        if not proxmox.vm_exists(vmid):
+            results.append({"vmid": vmid, "status": "missing"})
+            continue
+        try:
+            if proxmox.vm_is_running(vmid):
+                proc = proxmox.qm_stop(vmid)
+                if proc.returncode != 0:
+                    errors.append(f"stop {vmid}: {(proc.stderr or proc.stdout).strip()}")
+            proc = proxmox.qm_destroy(vmid)
+            if proc.returncode != 0:
+                errors.append(f"destroy {vmid}: {(proc.stderr or proc.stdout).strip()}")
+                results.append({"vmid": vmid, "status": "error"})
+            else:
+                results.append({"vmid": vmid, "status": "destroyed"})
+        except Exception as exc:  # noqa: BLE001 - collect and report
+            errors.append(f"{vmid}: {exc}")
+            results.append({"vmid": vmid, "status": "error"})
+
+    if errors and not force:
+        raise CleanupError("; ".join(errors))
+    return results
+
+
+def _net_value(nic: NetOverride) -> str:
+    parts: list[str] = []
+    if nic.mac:
+        parts.append(f"{nic.model}={nic.mac}")
+    else:
+        parts.append(nic.model)
+    parts.append(f"bridge={nic.bridge}")
+    if nic.tag is not None:
+        parts.append(f"tag={nic.tag}")
+    return ",".join(parts)
+
+
+def _major_version(text: str, prefix: str) -> int | None:
+    if prefix not in text:
+        return None
+    tail = text.split(prefix, 1)[1]
+    head = tail.split("/", 1)[0].split(" ", 1)[0]
+    try:
+        return int(head.split(".", 1)[0])
+    except (ValueError, IndexError):
+        return None
