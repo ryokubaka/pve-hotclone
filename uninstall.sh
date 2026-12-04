@@ -6,7 +6,7 @@
 
 set -eu
 
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 PREFIX=/usr/local/lib/hotclone
 BINDIR=/usr/local/bin
 PERLDIR=/usr/share/perl5/PVE/API2

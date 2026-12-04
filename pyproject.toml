@@ -24,3 +24,9 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+
+[tool.ruff.lint]
+select = ["E", "F", "S"]
+# E501: line length; S101: type-narrowing asserts; S110: best-effort cleanup
+# pass blocks; S603/S607: intentional list-argv Proxmox CLI calls.
+ignore = ["E501", "S101", "S110", "S603", "S607"]

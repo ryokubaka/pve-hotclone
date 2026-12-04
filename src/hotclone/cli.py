@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from typing import Any
 
 from hotclone import __version__, clone, plan as plan_mod, proxmox
 from hotclone.errors import HotcloneError, ValidationError

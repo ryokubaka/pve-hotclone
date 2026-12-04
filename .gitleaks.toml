@@ -1,0 +1,11 @@
+# gitleaks configuration for pve-hotclone.
+# Uses the default rule set and excludes only synthetic test fixtures if needed.
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Test fixtures and example clone plans"
+paths = [
+  '''(^|/)examples/plan\.json$''',
+]

@@ -32,6 +32,9 @@ class TargetConfigTests(unittest.TestCase):
         self.patcher = mock.patch.object(pveconfig, "CONFIG_DIR", self.config_dir)
         self.patcher.start()
         self.addCleanup(self.patcher.stop)
+        self.chown_patcher = mock.patch.object(pveconfig.os, "chown")
+        self.chown_patcher.start()
+        self.addCleanup(self.chown_patcher.stop)
         (self.config_dir / "111.conf").write_text(SOURCE_CONFIG, encoding="utf-8")
 
     def test_target_config_preserves_non_volume_entries(self):

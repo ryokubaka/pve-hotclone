@@ -7,7 +7,7 @@
 
 set -eu
 
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 PREFIX=/usr/local/lib/hotclone
 PYDIR="$PREFIX/python"
 BINDIR=/usr/local/bin

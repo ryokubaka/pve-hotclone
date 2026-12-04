@@ -1,0 +1,101 @@
+# After a pull request merges to main (or when a vX.Y.Z tag is pushed),
+# verify version alignment, build release artifacts + SHA256SUMS.txt, and
+# publish the GitHub release if that tag does not already have one.
+# Title shape matches existing repos: vX.Y.Z — short description.
+
+name: Release
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  release:
+    if: github.event_name != 'pull_request' || github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Determine target ref
+        id: target
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            echo "sha=$MERGE_SHA" >> "$GITHUB_OUTPUT"
+          else
+            echo "sha=$COMMIT_SHA" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ steps.target.outputs.sha }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Verify changelog and version alignment
+        run: python3 scripts/check-changelog.py
+
+      - name: Read version from CHANGELOG.md
+        id: changelog
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          notes="${RUNNER_TEMP}/release-notes.md"
+          parsed="$(HC_RELEASE_NOTES="$notes" bash scripts/changelog-release.sh)"
+          tag="$(printf '%s\n' "$parsed" | sed -n 's/^tag=//p')"
+          title="$(printf '%s\n' "$parsed" | sed -n 's/^title=//p')"
+          if [[ "$REF_TYPE" == "tag" && "$REF_NAME" != "$tag" ]]; then
+            echo "Pushed tag $REF_NAME does not match newest CHANGELOG release $tag" >&2
+            exit 1
+          fi
+          {
+            echo "tag=$tag"
+            echo "title=$title"
+            echo "notes=$notes"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build release artifacts and checksums
+        run: |
+          python3 -m pip install --upgrade build
+          bash scripts/ci/release-artifacts.sh
+
+      - name: Create tag and GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.changelog.outputs.tag }}
+          RELEASE_TITLE: ${{ steps.changelog.outputs.title }}
+          RELEASE_NOTES: ${{ steps.changelog.outputs.notes }}
+          TARGET_SHA: ${{ steps.target.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists"
+            exit 0
+          fi
+          gh release create "$RELEASE_TAG" \
+            --target "$TARGET_SHA" \
+            --title "$RELEASE_TITLE" \
+            --notes-file "$RELEASE_NOTES" \
+            dist/*
