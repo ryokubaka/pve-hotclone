@@ -98,6 +98,10 @@ MACs.
 - [Test plan](docs/test-plan.md)
 - [v0.1.0 scope](docs/v0.1.0.md)
 
+## Credits
+
+Inspired by [Rogue Labs' write-up on Proxmox Instant Clone](https://go.roguelabs.io/post/proxmox-instant-clone).
+
 ## License
 
 Apache-2.0.
