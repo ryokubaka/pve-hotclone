@@ -192,7 +192,8 @@ The orchestrator prints a freeze line and a JSON result array to the task log:
 ]
 ```
 
-`copy_ms` is reserved for a future background copy; `v0.1.0` does not copy disk
-data in the background because the target uses a qcow2 overlay.
+`copy_ms` is the time spent moving disks on LVM onto their own volumes after the
+clone (see Normalization). It is `0` on file storage, where the target keeps
+its qcow2 overlay.
 
 The exact timings are measured on the test host; they are not promises.

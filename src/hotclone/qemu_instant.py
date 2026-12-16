@@ -14,7 +14,7 @@ the source overlay and switches the block graph. Where an overlay file goes and
 how its volume ID is written comes from the storage backend
 (``hotclone.storage``).
 
-A disk on a block storage (LVM-thin) is frozen onto overlays in a scratch file
+A disk on a block storage (LVM) is frozen onto overlays in a scratch file
 storage. After the clone, ``hotclone.normalize`` gives the target a native
 volume and moves the source back onto its original one.
 
@@ -179,7 +179,7 @@ def _normalize(prepared: list[PreparedClone], results: list[CloneResult]) -> Non
             by_target[prep.target.target_vmid].warnings.append(str(exc))
         result = by_target[prep.target.target_vmid]
         if result.timings is not None:
-            result.timings["normalize_ms"] = int((time.monotonic() - started) * 1000)
+            result.timings["copy_ms"] = int((time.monotonic() - started) * 1000)
 
 
 def _normalize_after_rollback(prepared: list[PreparedClone]) -> None:
@@ -216,6 +216,7 @@ def _prepare(plan: ClonePlan, prepared: list[PreparedClone]) -> None:
             target_backend, _ = storage.resolve(target_storage)
             target_location = location(target_storage) if target_backend.holds_overlay_files else None
             scratch: storage.OverlayLocation | None = None
+            allocating: dict[str, int] = {}
             stamp = int(time.time())
             token = uuid.uuid4().hex[:8]
             disks: list[PreparedDisk] = []
@@ -239,7 +240,7 @@ def _prepare(plan: ClonePlan, prepared: list[PreparedClone]) -> None:
 
                 source_backend, source_cfg = storage.resolve(source_storage)
                 native: storage.NativeDisk | None = None
-                if isinstance(source_backend, storage.LvmThinBackend):
+                if isinstance(source_backend, storage.LvmBackend):
                     if scratch is None:
                         scratch = storage.scratch_location(plan.scratch_storage, plan.storage)
                     native = source_backend.native_disk(
@@ -247,10 +248,17 @@ def _prepare(plan: ClonePlan, prepared: list[PreparedClone]) -> None:
                     )
                     if lvm.lv_info(native.vg, native.lv) is not None:
                         raise CloneError(f"LV {native.vg}/{native.lv} already exists")
+                    if source_backend.allocates:
+                        allocating[source_storage] = allocating.get(source_storage, 0) + (
+                            proxmox.virtual_size(source_path)
+                        )
+                        problem = source_backend.space_problem(source_cfg, allocating[source_storage])
+                        if problem:
+                            raise CloneError(f"storage {source_storage!r}: {problem}")
                     if target_storage != source_storage:
                         print(
                             f"warning: target VM {target.target_vmid} disk {key} goes to "
-                            f"{source_storage}: a thin snapshot stays in its source's pool"
+                            f"{source_storage}: its LV stays in the source disk's volume group"
                         )
                     source_location = scratch
                     disk_location = scratch

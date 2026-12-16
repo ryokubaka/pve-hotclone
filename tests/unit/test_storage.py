@@ -16,6 +16,8 @@ CONFIGS = [
     {"storage": "share", "type": "cifs", "server": "nas", "share": "x", "content": "images"},
     {"storage": "nfsvm", "type": "nfs", "path": "/mnt/pve/nfsvm", "content": "images"},
     {"storage": "cifsiso", "type": "cifs", "path": "/mnt/pve/cifsiso", "content": "iso"},
+    {"storage": "vm-storage", "type": "lvm", "vgname": "vms", "content": "images"},
+    {"storage": "novg", "type": "lvm", "content": "images"},
 ]
 STATUSES = [
     {"name": "local", "status": "active"},
@@ -27,6 +29,8 @@ STATUSES = [
     {"name": "share", "status": "active"},
     {"name": "nfsvm", "status": "active"},
     {"name": "cifsiso", "status": "active"},
+    {"name": "vm-storage", "status": "active"},
+    {"name": "novg", "status": "active"},
 ]
 
 
@@ -43,7 +47,8 @@ class StorageBackendTests(unittest.TestCase):
         self.assertIsInstance(storage.backend_for("nfs"), storage.NetworkFileBackend)
         self.assertIsInstance(storage.backend_for("lvmthin"), storage.LvmThinBackend)
         self.assertIsNone(storage.backend_for("zfspool"))
-        self.assertEqual(storage.supported_types(), ["cifs", "dir", "lvmthin", "nfs"])
+        self.assertIsInstance(storage.backend_for("lvm"), storage.LvmBackend)
+        self.assertEqual(storage.supported_types(), ["cifs", "dir", "lvm", "lvmthin", "nfs"])
 
     def test_reasons(self):
         rows = {info.name: info for info in storage.all_storage()}
@@ -135,7 +140,7 @@ class LvmThinBackendTests(unittest.TestCase):
     def test_provision_takes_thin_snapshot_of_origin(self):
         disk = self.backend.native_disk(self.cfg, "local-lvm", 201, 0)
         with mock.patch.object(storage.lvm, "thin_snapshot") as snap:
-            self.backend.provision(disk, "local-lvm:vm-111-disk-0")
+            self.backend.provision(disk, "local-lvm:vm-111-disk-0", 0)
         snap.assert_called_once_with("pve", "vm-111-disk-0", "vm-201-disk-0")
 
     def test_capacity_guard(self):
@@ -174,3 +179,37 @@ class LvmThinBackendTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(HostError, "local-lvm.*99.0% full"):
                 storage.validate_plan_storage(plan, require_instant=True, source_storages={"local-lvm"})
+
+
+class LvmBackendTests(unittest.TestCase):
+    def setUp(self):
+        for name, value in (("storage_config", CONFIGS), ("storage_status", STATUSES)):
+            patcher = mock.patch.object(storage.proxmox, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.backend = storage.LvmBackend()
+        self.cfg = next(c for c in CONFIGS if c["storage"] == "vm-storage")
+
+    def test_reasons(self):
+        rows = {row.name: row for row in storage.all_storage()}
+        self.assertTrue(rows["vm-storage"].supported)
+        self.assertEqual(rows["novg"].reason, "has no vgname")
+        self.assertFalse(self.backend.holds_overlay_files)
+        self.assertEqual((self.backend.mirror_sync, self.backend.allocates), ("full", True))
+
+    def test_provision_allocates_a_thick_lv(self):
+        disk = self.backend.native_disk(self.cfg, "vm-storage", 201, 0)
+        self.assertEqual((disk.volume, disk.path), ("vm-storage:vm-201-disk-0", "/dev/vms/vm-201-disk-0"))
+        with mock.patch.object(storage.lvm, "create") as create:
+            self.backend.provision(disk, "vm-storage:vm-111-disk-0", 34359738368)
+        create.assert_called_once_with("vms", "vm-201-disk-0", 34359738368)
+
+    def test_space_problem(self):
+        with mock.patch.object(storage.lvm, "vg_free_bytes", return_value=100):
+            self.assertIsNone(self.backend.space_problem(self.cfg, 100))
+            self.assertIn("has 100 bytes free; the clone needs 101", self.backend.space_problem(self.cfg, 101))
+        with mock.patch.object(storage.lvm, "vg_free_bytes", return_value=None):
+            self.assertIn("volume group vms not found", self.backend.space_problem(self.cfg, 1))
+
+    def test_lvm_source_needs_scratch(self):
+        self.assertEqual(storage.scratch_location(None, "vm-storage").storage, "local")

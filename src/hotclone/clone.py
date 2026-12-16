@@ -6,7 +6,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from hotclone import locks, normalize, proxmox, storage
+from hotclone import __version__, locks, normalize, proxmox, storage
 from hotclone.errors import CleanupError, CloneError, HostError, ValidationError
 from hotclone.plan import ClonePlan, NetOverride
 
@@ -81,9 +81,9 @@ def check_host() -> HostCheck:
     pve_major = _major_version(pve, "pve-manager/")
     qemu_major = _major_version(qemu, "QEMU emulator version ")
     if pve_major != 9:
-        warnings.append(f"Proxmox {pve} is not 9.x; v0.1.0 targets 9.x")
+        warnings.append(f"Proxmox {pve} is not 9.x; hotclone {__version__} targets 9.x")
     if qemu_major != 11:
-        warnings.append(f"{qemu} is not QEMU 11.x; v0.1.0 targets 11.x")
+        warnings.append(f"{qemu} is not QEMU 11.x; hotclone {__version__} targets 11.x")
 
     storage_rows = [info.to_dict() for info in storage.all_storage()]
     for row in storage_rows:

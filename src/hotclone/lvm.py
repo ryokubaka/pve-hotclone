@@ -110,6 +110,50 @@ def thin_snapshot(vg: str, origin: str, name: str) -> LogicalVolume:
     return created
 
 
+def create(vg: str, name: str, size_bytes: int) -> LogicalVolume:
+    """Allocate an active thick LV of at least ``size_bytes`` (LVM rounds up to an extent)."""
+    check_name(vg, "volume group")
+    check_name(name, "logical volume")
+    if size_bytes <= 0:
+        raise HostError(f"invalid size {size_bytes} for {vg}/{name}")
+    proxmox.run(
+        [
+            "lvcreate",
+            "--name",
+            name,
+            "--size",
+            f"{size_bytes}b",
+            "--activate",
+            "y",
+            "--wipesignatures",
+            "y",
+            "--yes",
+            vg,
+        ],
+        timeout=120,
+    )
+    created = lv_info(vg, name)
+    if created is None:
+        raise HostError(f"lvcreate did not create {vg}/{name}")
+    return created
+
+
+def vg_free_bytes(vg: str) -> int | None:
+    """Free space in a volume group, or ``None`` when it does not exist."""
+    check_name(vg, "volume group")
+    proc = proxmox.run(
+        ["vgs", "--reportformat", "json", "--units", "b", "--nosuffix", "-o", "vg_free", vg],
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    try:
+        rows = json.loads(proc.stdout)["report"][0]["vg"]
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        raise HostError(f"could not parse vgs output for {vg}") from exc
+    return _int(rows[0].get("vg_free")) if rows else None
+
+
 def activate(vg: str, name: str) -> None:
     """Activate an LV (needed offline, where no running VM holds it open)."""
     check_name(vg, "volume group")

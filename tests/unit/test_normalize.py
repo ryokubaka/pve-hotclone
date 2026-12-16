@@ -19,6 +19,7 @@ class FakeVM:
         self.jobs: dict[str, dict] = {}
         self.calls: list[tuple[str, dict]] = []
         self.fail_job = fail_job
+        self.stuck = False
 
     def command(self, name, **args):
         self.calls.append((name, args))
@@ -38,10 +39,12 @@ class FakeVM:
         elif name == "query-jobs":
             out = []
             for job in self.jobs.values():
-                job["polls"] += 1
+                if not self.stuck:
+                    job["polls"] += 1
                 if job["status"] == "running" and job["polls"] > 1:
                     job["status"] = "ready"
-                out.append({k: v for k, v in job.items() if k in ("id", "status", "error")})
+                row = {k: v for k, v in job.items() if k in ("id", "status", "error")}
+                out.append({**row, "current-progress": job["polls"] << 20, "total-progress": 4 << 20})
             return {"return": out}
         elif name == "job-complete":
             job = self.jobs[args["id"]]
@@ -50,6 +53,8 @@ class FakeVM:
                 job["error"] = "Input/output error"
             else:
                 self._pivot(job["args"])
+        elif name == "job-cancel":
+            self.jobs[args["id"]].update(status="concluded", error="cancelled")
         elif name == "job-dismiss":
             del self.jobs[args["id"]]
         return {"return": {}}
@@ -96,6 +101,7 @@ class NormalizeTests(unittest.TestCase):
         configs = {
             "scratch": {"storage": "scratch", "type": "dir", "path": str(scratch), "content": "images"},
             "local-lvm": {"storage": "local-lvm", "type": "lvmthin", "vgname": "pve", "thinpool": "data", "content": "images"},
+            "vm-storage": {"storage": "vm-storage", "type": "lvm", "vgname": "pve", "content": "images"},
         }
         statuses = {name: {"status": "active"} for name in configs}
         self.state_dir = self.root / "state"
@@ -136,6 +142,8 @@ class NormalizeTests(unittest.TestCase):
             mock.patch.object(storage.lvm, "thin_snapshot", side_effect=lambda vg, o, n: self.lvs.add(n)),
             mock.patch.object(storage.lvm, "remove", side_effect=lambda vg, n: self.lvs.discard(n)),
             mock.patch.object(storage.lvm, "activate"),
+            mock.patch.object(storage.lvm, "create", side_effect=lambda vg, n, size: self.lvs.add(n)),
+            mock.patch.object(normalize.proxmox, "virtual_size", return_value=34359738368),
             mock.patch.object(normalize.proxmox, "run", side_effect=run),
             mock.patch.object(normalize.proxmox, "vm_exists", side_effect=lambda v: self.exists[v]),
             mock.patch.object(normalize.proxmox, "vm_is_running", side_effect=lambda v: self.running[v]),
@@ -145,21 +153,21 @@ class NormalizeTests(unittest.TestCase):
             self.addCleanup(patcher.stop)
         self.reports: list[str] = []
 
-    def state(self):
+    def state(self, storage_name="local-lvm"):
         return normalize.State(
             source_vmid=111,
             target_vmid=201,
             disks=[
                 normalize.DiskState(
                     key="virtio0",
-                    storage="local-lvm",
-                    origin_volume="local-lvm:vm-111-disk-0",
+                    storage=storage_name,
+                    origin_volume=f"{storage_name}:vm-111-disk-0",
                     origin_path=ORIGIN,
                     source_overlay_volume="scratch:111/vm-111-disk-0.hotclone-1-abc.qcow2",
                     source_overlay_path=str(self.source_overlay),
                     target_overlay_volume="scratch:201/vm-201-disk-0.qcow2",
                     target_overlay_path=str(self.target_overlay),
-                    target_volume="local-lvm:vm-201-disk-0",
+                    target_volume=f"{storage_name}:vm-201-disk-0",
                     target_vg="pve",
                     target_lv="vm-201-disk-0",
                 )
@@ -299,6 +307,42 @@ class NormalizeTests(unittest.TestCase):
             [row] = clone.normalize_pending([201])
         self.assertEqual(row["status"], "failed")
         self.assertIn("hotclone normalize --vmid 201", row["error"])
+
+    def test_thick_lvm_copies_the_whole_disk_onto_a_new_lv(self):
+        with mock.patch.object(storage.lvm, "thin_snapshot") as snap:
+            normalize.run(self.state("vm-storage"), report=self.reports.append)
+        snap.assert_not_called()
+        storage.lvm.create.assert_called_once_with("pve", "vm-201-disk-0", 34359738368)
+        normalize.proxmox.virtual_size.assert_called_once_with(str(self.target_overlay))
+        add = dict(self.target.calls)["blockdev-add"]
+        self.assertEqual(add["size"], 34359738368)
+        mirror = dict(self.target.calls)["blockdev-mirror"]
+        self.assertEqual((mirror["sync"], mirror["replaces"]), ("full", "ftarget"))
+        self.assertIn("virtio0: vm-storage:vm-201-disk-0,discard=on", self.config(201))
+        self.assertIn("virtio0: vm-storage:vm-111-disk-0,discard=on", self.config(111))
+        self.assertIn("block-commit", self.source.names())
+
+    def test_thick_lvm_offline_converts_the_chain(self):
+        self.running = {111: False, 201: False}
+        normalize.run(self.state("vm-storage"), report=self.reports.append)
+        self.assertEqual(
+            self.run_calls[0],
+            ["qemu-img", "convert", "-n", "-f", "qcow2", "-O", "raw", str(self.target_overlay), NATIVE],
+        )
+        self.assertEqual(self.run_calls[1], ["qemu-img", "commit", "-f", "qcow2", str(self.source_overlay)])
+
+    def test_stalled_job_is_cancelled(self):
+        self.target.stuck = True
+        with mock.patch.object(normalize, "JOB_STALL_TIMEOUT", 0.0):
+            with self.assertRaisesRegex(normalize.NormalizeError, "made no progress"):
+                normalize.run(self.state("vm-storage"), report=self.reports.append)
+        self.assertIn(("job-cancel", {"id": "hc-mirror-virtio0"}), self.target.calls)
+        self.assertIn("scratch:111/", self.config(111))
+
+    def test_job_progress_is_reported(self):
+        with mock.patch.object(normalize, "JOB_REPORT_INTERVAL", 0.0):
+            normalize.run(self.state("vm-storage"), report=self.reports.append)
+        self.assertIn("  hc-mirror-virtio0 on VM 201: running 25% (1 of 4 MiB)", self.reports)
 
     def test_load_missing_state(self):
         with self.assertRaisesRegex(normalize.NormalizeError, "no pending normalization"):

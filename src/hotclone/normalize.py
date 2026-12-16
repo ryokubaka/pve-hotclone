@@ -4,10 +4,11 @@ A disk on a block storage (LVM-thin) cannot hold the qcow2 overlays the live
 clone freezes onto, so the freeze puts both overlays on a scratch file storage,
 backed by the frozen source volume. After the clone, while both VMs run:
 
-1. Target: create its native volume from the frozen source volume (an LVM thin
-   snapshot), copy the target overlay's own writes onto it with
-   ``blockdev-mirror`` (``sync`` from the backend), and pivot. Then point the
-   target config at the native volume and delete the overlay.
+1. Target: create its native volume, copy onto it with ``blockdev-mirror``,
+   and pivot. On LVM-thin the volume is a thin snapshot of the frozen source
+   LV and only the target overlay's own writes are copied (``sync=top``). On
+   thick LVM it is a new LV and the whole disk is copied (``sync=full``). Then
+   point the target config at the native volume and delete the overlay.
 2. Source, only after its target is off the frozen volume: commit the source
    overlay back into the original volume (active ``block-commit``) and restore
    the original config entry.
@@ -36,8 +37,9 @@ from hotclone.errors import HotcloneError
 from hotclone.qmp import QMPClient
 
 STATE_DIR = Path("/var/lib/hotclone/normalize")
-JOB_TIMEOUT = 600.0
+JOB_STALL_TIMEOUT = 600.0
 JOB_POLL_INTERVAL = 0.2
+JOB_REPORT_INTERVAL = 10.0
 
 
 class NormalizeError(HotcloneError):
@@ -161,22 +163,30 @@ def _normalize_target(state: State, disk: DiskState, report: Callable[[str], Non
             f"target VM {vmid} disk {disk.key} is {current}; expected {disk.target_overlay_volume}"
         )
 
-    backend, cfg = storage.resolve(disk.storage)
-    if not isinstance(backend, storage.LvmThinBackend):
-        raise NormalizeError(f"storage {disk.storage!r} does not normalize")
+    backend = _lvm_backend(disk.storage)
     native = storage.NativeDisk(
         storage=disk.storage, volume=disk.target_volume, vg=disk.target_vg, lv=disk.target_lv
     )
+    # A thick LV is rounded up to a whole extent; the copy keeps the guest's size.
+    size = proxmox.virtual_size(disk.target_overlay_path) if backend.allocates else None
     if lvm.lv_info(native.vg, native.lv) is None:
-        backend.provision(native, disk.origin_volume)
+        backend.provision(native, disk.origin_volume, size or 0)
 
     step_started = time.monotonic()
     if proxmox.vm_is_running(vmid):
         with QMPClient(vmid) as qmp:
-            _mirror_onto(qmp, disk.key, disk.target_overlay_path, native.path, backend.mirror_sync, entry)
+            _mirror_onto(
+                qmp, disk.key, disk.target_overlay_path, native.path, backend.mirror_sync, entry, size, report
+            )
     else:
         lvm.activate(native.vg, native.lv)
-        _commit_offline_onto(disk.target_overlay_path, native.path)
+        if backend.allocates:
+            proxmox.run(
+                ["qemu-img", "convert", "-n", "-f", "qcow2", "-O", "raw", disk.target_overlay_path, native.path],
+                timeout=None,
+            )
+        else:
+            _commit_offline_onto(disk.target_overlay_path, native.path)
     pveconfig.rewrite_disk_volumes(vmid, {disk.key: disk.target_volume})
     _unlink_quietly(Path(disk.target_overlay_path))
     report(
@@ -200,11 +210,10 @@ def _normalize_source(state: State, disk: DiskState, report: Callable[[str], Non
     step_started = time.monotonic()
     if proxmox.vm_is_running(vmid):
         with QMPClient(vmid) as qmp:
-            _commit_active(qmp, disk.key, disk.source_overlay_path, disk.origin_path)
+            _commit_active(qmp, disk.key, disk.source_overlay_path, disk.origin_path, report)
     else:
-        backend, cfg = storage.resolve(disk.storage)
-        if not isinstance(backend, storage.LvmThinBackend):
-            raise NormalizeError(f"storage {disk.storage!r} does not normalize")
+        backend = _lvm_backend(disk.storage)
+        _, cfg = storage.resolve(disk.storage)
         lvm.activate(str(cfg["vgname"]), backend.lv_name(disk.origin_volume))
         proxmox.run(["qemu-img", "commit", "-f", "qcow2", disk.source_overlay_path], timeout=None)
     pveconfig.rewrite_disk_volumes(vmid, {disk.key: disk.origin_volume})
@@ -215,8 +224,22 @@ def _normalize_source(state: State, disk: DiskState, report: Callable[[str], Non
     )
 
 
+def _lvm_backend(name: str) -> storage.LvmBackend:
+    backend, _ = storage.resolve(name)
+    if not isinstance(backend, storage.LvmBackend):
+        raise NormalizeError(f"storage {name!r} does not normalize")
+    return backend
+
+
 def _mirror_onto(
-    qmp: QMPClient, key: str, overlay_path: str, native_path: str, sync: str, entry: str
+    qmp: QMPClient,
+    key: str,
+    overlay_path: str,
+    native_path: str,
+    sync: str,
+    entry: str,
+    size: int | None,
+    report: Callable[[str], None],
 ) -> None:
     """Copy the running overlay onto ``native_path`` and pivot the device to it."""
     nodes = _named_nodes(qmp)
@@ -228,7 +251,7 @@ def _mirror_onto(
 
     target_node = f"hcn-{key}"
     if not any(node.get("node-name") == target_node for node in nodes):
-        qmp.command("blockdev-add", **_raw_node_options(target_node, native_path, overlay, entry))
+        qmp.command("blockdev-add", **_raw_node_options(target_node, native_path, overlay, entry, size))
 
     root = _root_node(qmp, key)
     overlay_name = str(overlay["node-name"])
@@ -243,7 +266,7 @@ def _mirror_onto(
     if root != overlay_name:
         args["replaces"] = overlay_name
     try:
-        _run_job(qmp, "blockdev-mirror", args)
+        _run_job(qmp, "blockdev-mirror", args, report)
     except Exception:
         _blockdev_del_quietly(qmp, target_node)
         raise
@@ -253,7 +276,9 @@ def _mirror_onto(
     _blockdev_del_quietly(qmp, overlay_name)
 
 
-def _commit_active(qmp: QMPClient, key: str, overlay_path: str, origin_path: str) -> None:
+def _commit_active(
+    qmp: QMPClient, key: str, overlay_path: str, origin_path: str, report: Callable[[str], None]
+) -> None:
     nodes = _named_nodes(qmp)
     overlay = _node_on(nodes, overlay_path)
     base = _node_on(nodes, origin_path)
@@ -271,6 +296,7 @@ def _commit_active(qmp: QMPClient, key: str, overlay_path: str, origin_path: str
             "base-node": str(base["node-name"]),
             "auto-dismiss": False,
         },
+        report,
     )
     _blockdev_del_quietly(qmp, str(overlay["node-name"]))
 
@@ -282,17 +308,34 @@ def _commit_offline_onto(overlay_path: str, native_path: str) -> None:
     proxmox.run(["qemu-img", "commit", "-f", "qcow2", overlay_path], timeout=None)
 
 
-def _run_job(qmp: QMPClient, command: str, args: dict[str, Any], timeout: float | None = None) -> None:
-    """Start a block job (or adopt one left by an interrupted run) and wait for it."""
+def _run_job(
+    qmp: QMPClient, command: str, args: dict[str, Any], report: Callable[[str], None]
+) -> None:
+    """Start a block job (or adopt one left by an interrupted run) and wait for it.
+
+    A full copy can take a long time, so the job is cancelled only when it
+    makes no progress for ``JOB_STALL_TIMEOUT``. Progress is reported every
+    ``JOB_REPORT_INTERVAL``.
+    """
     job_id = str(args["job-id"])
     if _find_job(qmp, job_id) is None:
         qmp.command(command, **args)
-    deadline = time.monotonic() + (JOB_TIMEOUT if timeout is None else timeout)
+    now = time.monotonic()
+    deadline = now + JOB_STALL_TIMEOUT
+    next_report = now + JOB_REPORT_INTERVAL
+    progress: object = None
     completed = False
     while True:
         job = _find_job(qmp, job_id)
         if job is None:
             raise NormalizeError(f"{command} job {job_id} disappeared on VM {qmp.vmid}")
+        now = time.monotonic()
+        if job.get("current-progress") != progress:
+            progress = job.get("current-progress")
+            deadline = now + JOB_STALL_TIMEOUT
+        if now >= next_report:
+            report(f"  {job_id} on VM {qmp.vmid}: {_progress_text(job)}")
+            next_report = now + JOB_REPORT_INTERVAL
         status = job.get("status")
         if status == "ready" and not completed:
             qmp.command("job-complete", id=job_id)
@@ -308,8 +351,17 @@ def _run_job(qmp: QMPClient, command: str, args: dict[str, Any], timeout: float 
                 qmp.command("job-cancel", id=job_id)
             except Exception:  # noqa: BLE001 - best effort
                 pass
-            raise NormalizeError(f"{command} job {job_id} timed out on VM {qmp.vmid}")
+            raise NormalizeError(
+                f"{command} job {job_id} made no progress for {int(JOB_STALL_TIMEOUT)}s on VM {qmp.vmid}"
+            )
         time.sleep(JOB_POLL_INTERVAL)
+
+
+def _progress_text(job: dict[str, Any]) -> str:
+    done, total = job.get("current-progress"), job.get("total-progress")
+    if isinstance(done, int) and isinstance(total, int) and total > 0:
+        return f"{job.get('status')} {done * 100 // total}% ({done >> 20} of {total >> 20} MiB)"
+    return str(job.get("status"))
 
 
 def _find_job(qmp: QMPClient, job_id: str) -> dict[str, Any] | None:
@@ -342,15 +394,19 @@ def _root_node(qmp: QMPClient, key: str) -> str:
 
 
 def _raw_node_options(
-    node_name: str, path: str, like: dict[str, Any], entry: str
+    node_name: str, path: str, like: dict[str, Any], entry: str, size: int | None = None
 ) -> dict[str, Any]:
-    """A raw node on a block device with the cache and discard settings of ``like``."""
+    """A raw node on a block device with the cache and discard settings of ``like``.
+
+    ``size`` limits the node to the guest's disk size on an LV that LVM rounded
+    up to a whole extent, so the mirror target matches its source.
+    """
     cache = like.get("cache") or {}
     discard = any(part.strip() == "discard=on" for part in entry.split(",")[1:])
     detect_zeroes = str(like.get("detect_zeroes") or "off")
     if detect_zeroes == "unmap" and not discard:
         detect_zeroes = "on"
-    return {
+    options: dict[str, Any] = {
         "driver": "raw",
         "node-name": node_name,
         "discard": "unmap" if discard else "ignore",
@@ -358,6 +414,9 @@ def _raw_node_options(
         "cache": {"direct": bool(cache.get("direct")), "no-flush": bool(cache.get("no-flush"))},
         "file": {"driver": "host_device", "filename": path},
     }
+    if size is not None:
+        options["size"] = size
+    return options
 
 
 def _blockdev_del_quietly(qmp: QMPClient, node_name: str) -> None:

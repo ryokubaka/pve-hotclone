@@ -113,26 +113,25 @@ class NativeDisk:
         return f"/dev/{self.vg}/{self.lv}"
 
 
-class LvmThinBackend(StorageBackend):
-    """LVM-thin: raw thin LVs, no overlay files.
+class LvmBackend(StorageBackend):
+    """Thick LVM: one LV per disk, no overlay files.
 
-    A target disk becomes a thin snapshot of the frozen source LV in the same
-    pool, so it lives in the source disk's storage whatever the plan's storage
-    says. ``mirror_sync`` is ``top``: the snapshot already holds the frozen
-    data, so only the target's own writes are copied onto it.
+    A target disk gets a newly allocated LV in the source disk's volume group
+    and the whole disk is copied onto it (``mirror_sync`` ``full``), like
+    ``qm clone --full``, after the clone and while both VMs run.
     """
 
-    types = frozenset({"lvmthin"})
+    types = frozenset({"lvm"})
     normalizes = True
-    mirror_sync = "top"
-    pool_full_percent = 90.0
+    allocates = True
+    mirror_sync = "full"
 
     def unsupported_reason(self, cfg: dict[str, Any]) -> str | None:
         reason = super().unsupported_reason(cfg)
         if reason:
             return reason
-        if not cfg.get("vgname") or not cfg.get("thinpool"):
-            return "has no vgname or thinpool"
+        if not cfg.get("vgname"):
+            return "has no vgname"
         return None
 
     def lv_name(self, volume: str) -> str:
@@ -144,8 +143,47 @@ class LvmThinBackend(StorageBackend):
         lv = f"vm-{vmid}-disk-{index}"
         return NativeDisk(storage=storage, volume=f"{storage}:{lv}", vg=str(cfg["vgname"]), lv=lv)
 
-    def provision(self, disk: NativeDisk, origin_volume: str) -> None:
+    def provision(self, disk: NativeDisk, origin_volume: str, size_bytes: int) -> None:
+        lvm.create(disk.vg, disk.lv, size_bytes)
+
+    def space_problem(self, cfg: dict[str, Any], needed_bytes: int) -> str | None:
+        """Why ``needed_bytes`` of new LVs would not fit, if they would not."""
+        vg = str(cfg["vgname"])
+        free = lvm.vg_free_bytes(vg)
+        if free is None:
+            return f"volume group {vg} not found"
+        if needed_bytes > free:
+            return f"volume group {vg} has {free} bytes free; the clone needs {needed_bytes}"
+        return None
+
+
+class LvmThinBackend(LvmBackend):
+    """LVM-thin: raw thin LVs, no overlay files.
+
+    A target disk becomes a thin snapshot of the frozen source LV in the same
+    pool, so it lives in the source disk's storage whatever the plan's storage
+    says. ``mirror_sync`` is ``top``: the snapshot already holds the frozen
+    data, so only the target's own writes are copied onto it.
+    """
+
+    types = frozenset({"lvmthin"})
+    allocates = False
+    mirror_sync = "top"
+    pool_full_percent = 90.0
+
+    def unsupported_reason(self, cfg: dict[str, Any]) -> str | None:
+        reason = super().unsupported_reason(cfg)
+        if reason:
+            return reason
+        if not cfg.get("thinpool"):
+            return "has no thinpool"
+        return None
+
+    def provision(self, disk: NativeDisk, origin_volume: str, size_bytes: int) -> None:
         lvm.thin_snapshot(disk.vg, self.lv_name(origin_volume), disk.lv)
+
+    def space_problem(self, cfg: dict[str, Any], needed_bytes: int) -> str | None:
+        return None
 
     def capacity_problem(self, cfg: dict[str, Any]) -> str | None:
         vg, pool = str(cfg["vgname"]), str(cfg["thinpool"])
@@ -163,7 +201,7 @@ class LvmThinBackend(StorageBackend):
 
 BACKENDS: dict[str, StorageBackend] = {
     storage_type: backend
-    for backend in (DirBackend(), NetworkFileBackend(), LvmThinBackend())
+    for backend in (DirBackend(), NetworkFileBackend(), LvmBackend(), LvmThinBackend())
     for storage_type in backend.types
 }
 

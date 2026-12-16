@@ -82,18 +82,20 @@ default; `--keep-macs` copies the source MACs.
 
 - Proxmox VE 9.x.
 - QEMU 11.x.
-- Directory storage with qcow2 for v0.1.0.
+- `dir`, `cifs`, `nfs`, `lvmthin`, and `lvm` storage with qcow2 or raw disks
+  (v0.2.0; v0.1.0 supported directory storage with qcow2 only).
 - `hotclone check` reports the exact versions and supported backends.
 - No QEMU patch. `install.sh` installs the incoming-migration helper; `repair.sh`
   re-registers the API module after a Proxmox upgrade.
 
 ### Interfaces
 
-- CLI: `check`, `plan`, `clone`, `cleanup`, `queue`, `version`.
+- CLI: `check`, `plan`, `clone`, `cleanup`, `queue`, `normalize`, `version`.
 - Proxmox API: `POST /nodes/{node}/hotclone/clone`,
   `POST /nodes/{node}/hotclone/check`,
   `DELETE /nodes/{node}/hotclone/cleanup/{vmid}`,
-  `GET /nodes/{node}/hotclone/queue`.
+  `GET /nodes/{node}/hotclone/queue`,
+  `POST /nodes/{node}/hotclone/normalize/{vmid}`.
 - Proxmox task integration: the API returns a task UPID and the task log
   contains per-target timings.
 - Stable JSON output and exit codes.

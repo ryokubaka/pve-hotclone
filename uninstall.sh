@@ -2,7 +2,8 @@
 # uninstall.sh - remove pve-hotclone from this node.
 #
 # Removes the CLI, helper, API module and the registration in Nodes.pm. VM
-# configs and disk overlays are left untouched.
+# configs and disk overlays are left untouched. Refuses while a clone on LVM
+# still waits for 'hotclone normalize'.
 
 set -eu
 
@@ -16,6 +17,11 @@ log() { printf 'hotclone: %s\n' "$*"; }
 die() { printf 'hotclone: error: %s\n' "$*" >&2; exit 1; }
 
 [ "$(id -u)" -eq 0 ] || die "uninstall.sh must run as root"
+
+for state in /var/lib/hotclone/normalize/*.json; do
+    [ -e "$state" ] || continue
+    die "clone $(basename "$state" .json) is still on temporary overlays; run 'hotclone normalize' first"
+done
 
 log "removing pve-hotclone"
 

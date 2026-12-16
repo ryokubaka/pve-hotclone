@@ -56,6 +56,25 @@ class LvmTests(unittest.TestCase):
         with self.run_with(returncode=5), self.assertRaisesRegex(HostError, "did not create"):
             lvm.thin_snapshot("pve", "vm-111-disk-0", "vm-201-disk-0")
 
+    def test_create_thick_lv(self):
+        out = lvs_output(vg_name="vms", lv_name="vm-201-disk-0", lv_attr="-wi-a-----", lv_size="34363932672")
+        with self.run_with(stdout=out) as run:
+            lvm.create("vms", "vm-201-disk-0", 34359738368)
+        self.assertEqual(
+            run.call_args_list[0].args[0],
+            ["lvcreate", "--name", "vm-201-disk-0", "--size", "34359738368b", "--activate", "y",
+             "--wipesignatures", "y", "--yes", "vms"],
+        )
+        with self.assertRaisesRegex(HostError, "invalid size"):
+            lvm.create("vms", "vm-201-disk-0", 0)
+
+    def test_vg_free_bytes(self):
+        out = json.dumps({"report": [{"vg": [{"vg_free": "1048576"}]}]})
+        with self.run_with(stdout=out):
+            self.assertEqual(lvm.vg_free_bytes("vms"), 1048576)
+        with self.run_with(returncode=5):
+            self.assertIsNone(lvm.vg_free_bytes("nope"))
+
 
 if __name__ == "__main__":
     unittest.main()

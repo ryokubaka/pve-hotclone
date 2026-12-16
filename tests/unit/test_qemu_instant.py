@@ -88,6 +88,7 @@ class InstantCloneCase(unittest.TestCase):
             "local": {"storage": "local", "type": "dir", "path": str(self.root / "local"), "content": "images"},
             "ludus": {"storage": "ludus", "type": "cifs", "path": str(self.root / "ludus"), "content": "images"},
             "local-lvm": {"storage": "local-lvm", "type": "lvmthin", "vgname": "pve", "thinpool": "data", "content": "images"},
+            "vm-storage": {"storage": "vm-storage", "type": "lvm", "vgname": "vms", "content": "images"},
         }
         statuses = {name: {"name": name, "status": "active"} for name in configs}
 
@@ -295,6 +296,61 @@ class LvmThinCloneTests(InstantCloneCase):
         with self.assertRaisesRegex(CloneError, "could not find the block node"):
             qemu_instant.clone_set(self.plan())
         self.assertEqual(self.states, [])
+
+
+class ThickLvmCloneTests(InstantCloneCase):
+    LV = "/dev/vms/vm-111-disk-0"
+    GIB = 1 << 30
+
+    def setUp(self):
+        super().setUp()
+        config = {"name": "src", "virtio0": "vm-storage:vm-111-disk-0,size=32G", "virtio1": "vm-storage:vm-111-disk-1,size=8G"}
+        lv1 = "/dev/vms/vm-111-disk-1"
+        FakeQMP.nodes = [
+            {"node-name": "f-virtio0", "drv": "raw", "file": self.LV},
+            {"node-name": "f-virtio1", "drv": "raw", "file": lv1},
+        ]
+        paths = {"vm-storage:vm-111-disk-0": self.LV, "vm-storage:vm-111-disk-1": lv1}
+        sizes = {self.LV: 32 * self.GIB, lv1: 8 * self.GIB}
+        self.states = []
+        for patcher in (
+            mock.patch.object(qemu_instant.pveconfig, "read_config", return_value=config),
+            mock.patch.object(qemu_instant.proxmox, "volume_path", side_effect=paths.__getitem__),
+            mock.patch.object(qemu_instant.proxmox, "disk_format", return_value="raw"),
+            mock.patch.object(qemu_instant.proxmox, "virtual_size", side_effect=sizes.__getitem__),
+            mock.patch.object(qemu_instant.normalize, "run", side_effect=self.states.append),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def plan(self):
+        return ClonePlan(
+            node="ludus",
+            storage="vm-storage",
+            targets=[CloneTarget(source_vmid=111, target_vmid=201, name="t1")],
+        )
+
+    def test_thick_lvm_disks_are_normalized_onto_new_lvs(self):
+        with mock.patch.object(storage.lvm, "vg_free_bytes", return_value=40 * self.GIB):
+            qemu_instant.clone_set(self.plan())
+        self.assertEqual(
+            self.written[201]["disks"],
+            {"virtio0": "local:201/vm-201-disk-0.qcow2", "virtio1": "local:201/vm-201-disk-1.qcow2"},
+        )
+        [state] = self.states
+        self.assertEqual(
+            [(d.target_volume, d.target_vg) for d in state.disks],
+            [("vm-storage:vm-201-disk-0", "vms"), ("vm-storage:vm-201-disk-1", "vms")],
+        )
+
+    def test_clone_is_refused_when_the_volume_group_cannot_hold_the_copies(self):
+        with mock.patch.object(storage.lvm, "vg_free_bytes", return_value=39 * self.GIB):
+            with self.assertRaisesRegex(CloneError, "has 41875931136 bytes free; the clone needs 42949672960"):
+                qemu_instant.clone_set(self.plan())
+        self.assertEqual(self.written, {})
+        self.assertEqual(self.states, [])
+        for args in self.qemu_img:
+            self.assertFalse(Path(args[-1]).exists())
 
 
 class HelperTests(unittest.TestCase):

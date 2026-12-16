@@ -199,6 +199,18 @@ def disk_format(path: str) -> str:
     return str(data.get("format") or "unknown")
 
 
+def virtual_size(path: str) -> int:
+    """Guest-visible size of an image, which may be open by a running VM."""
+    proc = run(["qemu-img", "info", "--output=json", "--force-share", path])
+    try:
+        size = int(json.loads(proc.stdout)["virtual-size"])
+    except (ValueError, KeyError, TypeError) as exc:
+        raise HostError(f"could not read the size of {path}") from exc
+    if size <= 0:
+        raise HostError(f"{path} has no size")
+    return size
+
+
 def disk_info(config: dict[str, str]) -> list[dict[str, str]]:
     out: list[dict[str, str]] = []
     for disk in disk_volumes(config):

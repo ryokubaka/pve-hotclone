@@ -75,7 +75,8 @@ barrier bounds the skew to that interval.
   paused window.
 - Non-volume disk entries such as `ide2: none,media=cdrom` are preserved in the
   target config.
-- `v0.1.0` supports qcow2 VM disks. EFI and TPM state disks are out of scope.
+- Source disks may be qcow2 or raw on any supported storage. EFI and TPM state
+  disks must be qcow2.
 
 Storage specifics live in a backend per Proxmox storage type
 (`hotclone.storage.BACKENDS`). A backend says whether a storage can be used,
@@ -89,6 +90,7 @@ freeze still rewrites the source config for the disks already moved.
 | `dir` | `DirBackend` | `<path>/images/<vmid>/` |
 | `cifs`, `nfs` | `NetworkFileBackend` | `<path or /mnt/pve/<storage>>/images/<vmid>/` |
 | `lvmthin` | `LvmThinBackend` | scratch file storage, then normalized onto thin LVs |
+| `lvm` | `LvmBackend` | scratch file storage, then copied onto new thick LVs |
 
 A storage must include VM disk images in its content.
 
@@ -151,8 +153,8 @@ from dead processes are dropped when the registry is read.
 ## LVM-thin
 
 A block storage cannot hold the qcow2 overlays the freeze needs, and the
-target's native volume cannot exist before the freeze. A disk on `lvmthin` is
-therefore cloned in two phases.
+target's native volume cannot exist before the freeze. A disk on `lvmthin` or
+`lvm` is therefore cloned in two phases.
 
 1. Freeze. Both overlays go to a scratch file storage (`scratch_storage`, else
    the plan storage if it holds files, else `local`), backed by the source LV.
@@ -182,6 +184,23 @@ their overlays, which stay valid, and the clone result has a warning.
 
 A clone is refused when the thin pool is over 90% full for data or metadata.
 The mirror writes into the pool while the guests run.
+
+### Thick LVM
+
+Thick LVs have no cheap snapshot, so on `lvm` the target's LV is newly
+allocated (`lvcreate --size`) and the mirror uses `sync=full`: the whole disk is
+copied, as `qm clone --full` does, but after the clone and while both VMs run.
+The clone is ready as fast as on file storage; the copy costs a full disk of
+space and I/O per target. Until it finishes, the source LV stays frozen and the
+source writes to its scratch overlay. The task log reports the copy's progress
+every 10 seconds, and `copy_ms` in the clone timings is its duration.
+
+LVM rounds an LV up to a whole extent, so the new LV can be a little larger than
+the source disk. The mirror target is limited to the source's size, and the
+guest sees the extra space only after a restart, as with any disk Proxmox
+allocates on LVM. A clone is refused when the volume group cannot hold every new
+LV. A block job is cancelled only when it makes no progress for 10 minutes.
+Offline, the target's chain is written onto the new LV with `qemu-img convert`.
 
 ## Failure handling
 
