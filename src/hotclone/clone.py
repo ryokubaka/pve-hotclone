@@ -10,6 +10,19 @@ from hotclone import locks, proxmox, storage
 from hotclone.errors import CleanupError, CloneError, HostError, ValidationError
 from hotclone.plan import ClonePlan, NetOverride
 
+SOURCE_FORMATS = ("qcow2", "raw")
+
+
+def source_formats(disk_key: str) -> tuple[str, ...]:
+    """Formats the live clone accepts for a source disk.
+
+    EFI and TPM state disks are not attached as ordinary QEMU block devices
+    (pflash, swtpm), so a raw one cannot be frozen with a block-layer snapshot.
+    """
+    if disk_key in proxmox.SPECIAL_DISK_KEYS:
+        return ("qcow2",)
+    return SOURCE_FORMATS
+
 
 @dataclass
 class CloneResult:
@@ -72,9 +85,9 @@ def check_host() -> HostCheck:
 
     storage_rows = [info.to_dict() for info in storage.all_storage()]
     for row in storage_rows:
-        if not row["supported"]:
+        if not row["supported"] and "images" in row["content"].split(","):
             warnings.append(
-                f"storage {row['name']} is {row['type']}; v0.1.0 supports directory storage"
+                f"storage {row['name']} ({row['type']}) cannot be used for a live clone: {row['reason']}"
             )
 
     return HostCheck(
@@ -101,6 +114,7 @@ def validate_plan_for_host(plan: ClonePlan, check: HostCheck) -> list[str]:
     }
 
     warnings: list[str] = []
+    source_storages: set[str] = set()
     for target in plan.targets:
         if target.pool and not proxmox.pool_exists(target.pool):
             raise HostError(f"pool {target.pool!r} does not exist")
@@ -120,18 +134,25 @@ def validate_plan_for_host(plan: ClonePlan, check: HostCheck) -> list[str]:
             )
         for disk in proxmox.disk_info(config):
             fmt = disk.get("format", "unknown")
-            if fmt not in {"qcow2", "raw", "unknown"}:
+            allowed = source_formats(disk["key"])
+            if fmt not in {*allowed, "unknown"}:
                 raise HostError(
                     f"source VM {target.source_vmid} disk {disk['key']} is {fmt}; "
-                    "v0.1.0 expects qcow2"
+                    f"the live clone needs {' or '.join(allowed)}"
                 )
             if fmt == "unknown":
                 warnings.append(
                     f"source VM {target.source_vmid} disk {disk['key']} format could not be read"
                 )
+            storage_name, sep, _ = disk["volume"].partition(":")
+            if sep:
+                source_storages.add(storage_name)
 
+    instant = plan.mode == "instant"
     warnings += storage.validate_plan_storage(
-        plan, require_instant=plan.mode == "instant"
+        plan,
+        require_instant=instant,
+        source_storages=source_storages if instant else None,
     )
     return warnings
 
@@ -258,6 +279,7 @@ def clone_instant(
         return _dry_run_results(plan)
 
     try:
+        # Imported here: hotclone.qemu_instant imports this module.
         from hotclone.qemu_instant import clone_set
     except ImportError as exc:
         raise CloneError(

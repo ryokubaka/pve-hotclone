@@ -18,9 +18,14 @@ Each bullet uses a single tag:
 - [Add] **Concurrent deploy queue** — clones and cleanups that share a source or target VMID now wait for each other in arrival order instead of failing or colliding on QMP, migration state, and VM configs. Jobs that share no VMID still run at the same time. A waiting job prints what it is waiting for to the task log.
 - [Add] **Job queue view** — `hotclone queue` and `GET /nodes/{node}/hotclone/queue` list running and waiting jobs with their owner, Proxmox task, VMIDs, and blockers. The API passes the caller and task UPID to the CLI with `--owner` and `--task`.
 - [Add] **Opt-in lock timeout** — `--lock-timeout SECONDS` on `clone` and `cleanup` gives up after waiting that long (exit code 6). By default a job waits until the conflicting jobs finish.
+- [Add] **Raw source disks** — the live clone accepts raw as well as qcow2 source disks. The target overlay and the source's new overlay are qcow2 files backed by the raw image. EFI and TPM state disks still need qcow2.
 - [Fix] **Race-free host checks** — the target-VMID-free and source-running checks now run inside the job lock, so two deploys can no longer both pass them and then collide.
 - [Fix] **Proxmox config lock** — target config creation and the source config rewrite hold Proxmox's per-VM config lock, so they no longer interleave with `qm set` and other Proxmox config writes.
+- [Fix] **Partial freeze rollback** — if the freeze fails after some of a source's disks were snapshotted, rollback now rewrites the source config for those disks, so a later restart does not fall back to the frozen image. Pre-created overlays that were not used are deleted.
+- [Fix] **Source disk storage check** — instant clones now check the storages that hold the source disks, not only the target storage, and report why a storage cannot be used.
+- [Improve] **Storage backend interface** — where overlay files go and how their volume IDs are written now comes from a per-storage-type backend (`hotclone.storage`), so new storage types do not touch the orchestrator. `hotclone check` shows why each unsupported storage is unsupported.
 - [Improve] **In-progress release in the changelog check** — an undated newest release that is newer than the package version is accepted while the release is being built, and the release workflow publishes nothing for it, so merging part of a release does not tag it early.
+- [Perf] **Shorter freeze** — the source overlays are created before the migration starts, and the freeze opens them with `blockdev-snapshot-sync` `mode=existing`, so the pause no longer includes creating image files. This matters most on network storage.
 
 ## [0.1.0] - 2026-12-02
 

@@ -34,9 +34,11 @@ The clone is built from two primitives:
    `pause-before-switchover`. The source pre-copies memory while it runs, then
    pauses for the final switchover.
 2. **Disk freeze**: an external qcow2 snapshot via QMP
-   `blockdev-snapshot-sync` on the source's qcow2 child node. The active disk is
-   frozen and becomes the target's backing file; the source continues on a new
-   overlay.
+   `blockdev-snapshot-sync` on the source's format node (qcow2 or raw). The
+   active disk is frozen and becomes the target's backing file; the source
+   continues on a new qcow2 overlay. The overlay is created before the
+   migration starts and opened with `mode=existing`, so the pause only opens a
+   file and switches the block graph.
 
 The target is started by `scripts/hotclone-start-incoming.pl`, which calls
 `PVE::QemuServer::vm_start` with `statefile => 'unix'` and `type => 'secure'`.
@@ -62,8 +64,9 @@ barrier bounds the skew to that interval.
 
 ## Disk handling
 
-- The target disk is a sibling qcow2 overlay whose backing file is the source's
-  frozen disk.
+- The target disk is a qcow2 overlay whose backing file is the source's frozen
+  disk. The frozen disk may be qcow2 or raw; EFI and TPM state disks must be
+  qcow2 because they are not ordinary QEMU block devices.
 - The source is rewritten to a new overlay whose backing file is the frozen
   disk. Source and target then diverge independently.
 - The source config rewrite is a line edit that preserves comments, `[PENDING]`
@@ -74,9 +77,12 @@ barrier bounds the skew to that interval.
   target config.
 - `v0.1.0` supports qcow2 VM disks. EFI and TPM state disks are out of scope.
 
-For v0.1.0 the backend is directory storage with qcow2. The storage interface is
-explicit so LVM-thin, ZFS, and Ceph can be added without changing the
-orchestrator.
+Storage specifics live in a backend per Proxmox storage type
+(`hotclone.storage.BACKENDS`). A backend says whether a storage can be used,
+where overlay files go, and how their volume IDs are written. The orchestrator
+asks the backend and does not assume directory storage. Each disk is marked
+frozen as soon as its snapshot succeeds, so a failure part-way through the
+freeze still rewrites the source config for the disks already moved.
 
 ## Target identity
 

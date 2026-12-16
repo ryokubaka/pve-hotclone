@@ -88,7 +88,10 @@ Rules:
 - `source_vmid` and `target_vmid` must be positive integers and must not
   collide.
 - `target_vmid` must not already exist.
-- `storage` must be a snapshot-capable backend.
+- `storage`, and every storage that holds a source disk, must be a supported
+  backend. `hotclone check` lists each storage with the reason it is not
+  supported.
+- Source disks must be qcow2 or raw. EFI and TPM state disks must be qcow2.
 - `net` entries replace the source NICs in order. Omitted NICs are copied.
 - `name` must be a valid Proxmox VM name.
 - `description` is passed through as-is. It is written as a Proxmox comment line

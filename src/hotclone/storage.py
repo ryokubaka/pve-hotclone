@@ -1,7 +1,13 @@
-"""Storage detection and plan checks.
+"""Storage backends and plan checks.
 
-v0.1.0 supports directory storage with qcow2. The interface is explicit so
-lvmthin, zfspool, and rbd can be added without changing the orchestrator.
+A backend describes what the live clone can do on one Proxmox storage type:
+whether the storage can hold the qcow2 overlay files the clone creates, where
+those files go, and how their volume IDs are written. The orchestrator in
+``hotclone.qemu_instant`` asks the backend instead of assuming directory
+storage.
+
+Supported types are listed in ``BACKENDS``. Other types are reported by
+``hotclone check`` with the reason they are not supported.
 """
 
 from __future__ import annotations
@@ -9,7 +15,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from hotclone import proxmox
 from hotclone.errors import HostError
@@ -20,7 +26,61 @@ INSTALLED_HELPER = Path("/usr/local/lib/hotclone/start-incoming.pl")
 REPO_HELPER = Path(__file__).resolve().parents[2] / "scripts" / "hotclone-start-incoming.pl"
 
 SNAPSHOT_CAPABLE_TYPES = {"dir", "lvmthin", "zfspool", "rbd", "btrfs"}
-SUPPORTED_TYPES = {"dir"}
+
+
+class StorageBackend:
+    """What the live clone needs from one Proxmox storage type."""
+
+    types: ClassVar[frozenset[str]] = frozenset()
+
+    def unsupported_reason(self, cfg: dict[str, Any]) -> str | None:
+        """Why this storage cannot be used, or ``None`` when it can."""
+        if "images" not in str(cfg.get("content") or "").split(","):
+            return "content does not include VM disk images"
+        return None
+
+    def overlay_dir(self, cfg: dict[str, Any], vmid: int) -> Path:
+        raise HostError(f"storage {cfg.get('storage')!r} cannot hold qcow2 overlay files")
+
+    def volume_id(self, storage: str, vmid: int, filename: str) -> str:
+        raise HostError(f"storage {storage!r} cannot hold qcow2 overlay files")
+
+
+class FileBackend(StorageBackend):
+    """A storage that holds image files under ``<path>/images/<vmid>/``."""
+
+    def unsupported_reason(self, cfg: dict[str, Any]) -> str | None:
+        reason = super().unsupported_reason(cfg)
+        if reason:
+            return reason
+        if not cfg.get("path"):
+            return "has no path"
+        return None
+
+    def overlay_dir(self, cfg: dict[str, Any], vmid: int) -> Path:
+        return Path(str(cfg["path"])) / "images" / str(vmid)
+
+    def volume_id(self, storage: str, vmid: int, filename: str) -> str:
+        return f"{storage}:{vmid}/{filename}"
+
+
+class DirBackend(FileBackend):
+    types = frozenset({"dir"})
+
+
+BACKENDS: dict[str, StorageBackend] = {
+    storage_type: backend
+    for backend in (DirBackend(),)
+    for storage_type in backend.types
+}
+
+
+def backend_for(storage_type: str) -> StorageBackend | None:
+    return BACKENDS.get(storage_type)
+
+
+def supported_types() -> list[str]:
+    return sorted(BACKENDS)
 
 
 @dataclass
@@ -32,6 +92,7 @@ class StorageInfo:
     active: bool
     snapshot_capable: bool
     supported: bool
+    reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -42,7 +103,23 @@ class StorageInfo:
             "active": self.active,
             "snapshot_capable": self.snapshot_capable,
             "supported": self.supported,
+            "reason": self.reason,
         }
+
+
+@dataclass
+class OverlayLocation:
+    """Where the clone writes qcow2 overlay files for one storage."""
+
+    storage: str
+    backend: StorageBackend
+    cfg: dict[str, Any]
+
+    def image_dir(self, vmid: int) -> Path:
+        return self.backend.overlay_dir(self.cfg, vmid)
+
+    def volume_id(self, vmid: int, filename: str) -> str:
+        return self.backend.volume_id(self.storage, vmid, filename)
 
 
 def _storage_tables() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
@@ -51,18 +128,26 @@ def _storage_tables() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, An
     return configs, statuses
 
 
-def _storage_info(cfg: dict[str, Any], status: dict[str, Any]) -> StorageInfo:
-    name = str(cfg.get("storage") or "")
+def _unsupported_reason(cfg: dict[str, Any]) -> str | None:
     storage_type = str(cfg.get("type") or "")
-    content = str(cfg.get("content") or "")
+    backend = backend_for(storage_type)
+    if backend is None:
+        return f"type {storage_type} is not supported (supported: {', '.join(supported_types())})"
+    return backend.unsupported_reason(cfg)
+
+
+def _storage_info(cfg: dict[str, Any], status: dict[str, Any]) -> StorageInfo:
+    storage_type = str(cfg.get("type") or "")
+    reason = _unsupported_reason(cfg)
     return StorageInfo(
-        name=name,
+        name=str(cfg.get("storage") or ""),
         type=storage_type,
         path=cfg.get("path"),
-        content=content,
+        content=str(cfg.get("content") or ""),
         active=status.get("status") == "active",
         snapshot_capable=storage_type in SNAPSHOT_CAPABLE_TYPES,
-        supported=storage_type in SUPPORTED_TYPES and "images" in content.split(","),
+        supported=reason is None,
+        reason=reason,
     )
 
 
@@ -83,6 +168,20 @@ def all_storage() -> list[StorageInfo]:
     return out
 
 
+def overlay_location(name: str) -> OverlayLocation:
+    """Resolve where overlay files for storage ``name`` go."""
+    configs, _ = _storage_tables()
+    cfg = configs.get(name)
+    if cfg is None:
+        raise HostError(f"storage {name!r} does not exist")
+    reason = _unsupported_reason(cfg)
+    if reason:
+        raise HostError(f"storage {name!r} cannot be used for a live clone: {reason}")
+    backend = backend_for(str(cfg.get("type") or ""))
+    assert backend is not None
+    return OverlayLocation(storage=name, backend=backend, cfg=cfg)
+
+
 def incoming_helper_path() -> Path | None:
     """Locate the incoming-migration helper without raising."""
     override = os.environ.get(HELPER_ENV)
@@ -99,9 +198,15 @@ def instant_available() -> bool:
     return incoming_helper_path() is not None
 
 
-def validate_plan_storage(plan: ClonePlan, *, require_instant: bool) -> list[str]:
+def validate_plan_storage(
+    plan: ClonePlan,
+    *,
+    require_instant: bool,
+    source_storages: set[str] | None = None,
+) -> list[str]:
+    """Check every target storage and every storage that holds a source disk."""
     warnings: list[str] = []
-    storage_names = {plan.storage}
+    storage_names = {plan.storage} | set(source_storages or ())
     for target in plan.targets:
         if target.storage:
             storage_names.add(target.storage)
@@ -115,11 +220,7 @@ def validate_plan_storage(plan: ClonePlan, *, require_instant: bool) -> list[str
         if not info.active:
             raise HostError(f"storage {name!r} is not active")
         if not info.supported:
-            raise HostError(
-                f"storage {name!r} is {info.type}; v0.1.0 supports directory storage with images"
-            )
-        if not info.snapshot_capable:
-            raise HostError(f"storage {name!r} does not support snapshots")
+            raise HostError(f"storage {name!r} ({info.type}) cannot be used for a live clone: {info.reason}")
 
     if require_instant:
         if not instant_available():

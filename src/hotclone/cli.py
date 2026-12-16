@@ -113,7 +113,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
         print(f"instant clone available: {'yes' if check.instant_available else 'no'}")
         print("storage:")
         for row in check.storage:
-            supported = "supported" if row["supported"] else "unsupported"
+            supported = "supported" if row["supported"] else f"unsupported: {row['reason']}"
             print(
                 f"  {row['name']}: {row['type']} ({supported}, "
                 f"snapshots={'yes' if row['snapshot_capable'] else 'no'})"

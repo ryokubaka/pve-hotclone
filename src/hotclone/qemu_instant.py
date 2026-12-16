@@ -5,9 +5,14 @@ The clone is built from two primitives:
 * a QEMU live migration with ``pause-before-switchover``: RAM and device state
   are pre-copied while the source runs, then the source pauses for the final
   switchover;
-* external qcow2 snapshots taken at that pause: the source's active disk is
-  frozen and becomes the backing file for the clone, while the source continues
-  on a new overlay.
+* external qcow2 snapshots taken at that pause: the source's active disk
+  (qcow2 or raw) is frozen and becomes the backing file for the clone, while
+  the source continues on a new qcow2 overlay.
+
+Both overlays are created before the migration starts, so the pause only opens
+the source overlay and switches the block graph. Where an overlay file goes and
+how its volume ID is written comes from the storage backend
+(``hotclone.storage``).
 
 The target is started in incoming-migration mode, receives the source's state at
 the pause, and is resumed together with the source. No guest boot happens.
@@ -27,6 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from hotclone import pveconfig, proxmox, storage
+from hotclone.clone import CloneResult, source_formats
 from hotclone.errors import CloneError
 from hotclone.plan import ClonePlan, CloneTarget
 from hotclone.qmp import QMPClient
@@ -34,21 +40,31 @@ from hotclone.qmp import QMPClient
 MIGRATE_SOCKET_DIR = Path("/run/qemu-server")
 PRE_SWITCHOVER_TIMEOUT = 120.0
 MIGRATION_TIMEOUT = 120.0
-DISK_INDEX_RE = re.compile(r"-disk-(\d+)\.qcow2$")
+DISK_INDEX_RE = re.compile(r"-disk-(\d+)(?:\.[A-Za-z0-9]+)?$")
+FORMAT_DRIVERS = {"qcow2", "raw"}
+
+
+@dataclass
+class PreparedDisk:
+    key: str
+    volume: str
+    path: str
+    format: str
+    storage: str
+    index: int
+    target_volume: str
+    source_overlay: Path
+    source_overlay_volume: str
+    overlay_node: str
+    node: str | None = None
+    frozen: bool = False
 
 
 @dataclass
 class PreparedClone:
     target: CloneTarget
     source_config: dict[str, str]
-    source_volumes: dict[str, str] = field(default_factory=dict)
-    source_paths: dict[str, str] = field(default_factory=dict)
-    source_storages: dict[str, str] = field(default_factory=dict)
-    source_storage_paths: dict[str, str] = field(default_factory=dict)
-    source_nodes: dict[str, str] = field(default_factory=dict)
-    source_indexes: dict[str, int] = field(default_factory=dict)
-    target_volumes: dict[str, str] = field(default_factory=dict)
-    source_storage: str = ""
+    disks: list[PreparedDisk] = field(default_factory=list)
     target_storage: str = ""
     qmp: QMPClient | None = None
     started_at: float = 0.0
@@ -58,17 +74,19 @@ class PreparedClone:
     migrated_at: float | None = None
     resumed_at: float | None = None
     target_started: bool = False
-    source_replacements: dict[str, str] = field(default_factory=dict)
     config_rewritten: bool = False
 
+    @property
+    def source_replacements(self) -> dict[str, str]:
+        """Config replacements for the disks already frozen at the barrier."""
+        return {disk.key: disk.source_overlay_volume for disk in self.disks if disk.frozen}
 
-def clone_set(plan: ClonePlan) -> list[Any]:
+
+def clone_set(plan: ClonePlan) -> list[CloneResult]:
     """Clone every target in the plan from its running source.
 
     The plan must already be validated by ``clone.clone_instant``.
     """
-    from hotclone.clone import CloneResult
-
     started_at = time.monotonic()
     prepared: list[PreparedClone] = []
     try:
@@ -124,25 +142,18 @@ def _prepare(plan: ClonePlan, prepared: list[PreparedClone]) -> None:
         pool_added = False
         try:
             source_config = pveconfig.read_config(target.source_vmid)
-            source_volumes: dict[str, str] = {}
-            source_paths: dict[str, str] = {}
-            source_storages: dict[str, str] = {}
-            source_storage_paths: dict[str, str] = {}
-            source_nodes: dict[str, str] = {}
-            source_indexes: dict[str, int] = {}
-            target_volumes: dict[str, str] = {}
-            source_storage = ""
             target_storage = target.storage or plan.storage
-            storage_paths: dict[str, Path] = {}
+            locations: dict[str, storage.OverlayLocation] = {}
 
-            def storage_path(name: str) -> Path:
-                if name not in storage_paths:
-                    storage_paths[name] = _storage_path(name)
-                return storage_paths[name]
+            def location(name: str) -> storage.OverlayLocation:
+                if name not in locations:
+                    locations[name] = storage.overlay_location(name)
+                return locations[name]
 
-            target_path = storage_path(target_storage)
-            target_images = target_path / "images" / str(target.target_vmid)
-            target_images.mkdir(parents=True, exist_ok=True)
+            target_location = location(target_storage)
+            stamp = int(time.time())
+            token = uuid.uuid4().hex[:8]
+            disks: list[PreparedDisk] = []
 
             disk_number = 0
             for key in pveconfig.disk_keys(source_config):
@@ -151,34 +162,55 @@ def _prepare(plan: ClonePlan, prepared: list[PreparedClone]) -> None:
                     continue
                 source_path = proxmox.volume_path(volume)
                 fmt = proxmox.disk_format(source_path)
-                if fmt != "qcow2":
+                allowed = source_formats(key)
+                if fmt not in allowed:
                     raise CloneError(
                         f"source VM {target.source_vmid} disk {key} is {fmt}; "
-                        "the live clone needs qcow2"
+                        f"the live clone needs {' or '.join(allowed)}"
                     )
-                storage = _volume_storage(volume)
-                if not source_storage:
-                    source_storage = storage
+                source_storage = _volume_storage(volume)
                 index = _disk_index(source_path, disk_number)
                 disk_number += 1
 
                 filename = f"vm-{target.target_vmid}-disk-{index}.qcow2"
-                dest_path = target_images / filename
-                _create_overlay(source_path, dest_path)
+                dest_path = target_location.image_dir(target.target_vmid) / filename
+                _create_overlay(source_path, fmt, dest_path)
                 created_paths.append(dest_path)
 
-                source_volumes[key] = volume
-                source_paths[key] = source_path
-                source_storages[key] = storage
-                source_storage_paths[key] = str(storage_path(storage))
-                source_indexes[key] = index
-                target_volumes[key] = f"{target_storage}:{target.target_vmid}/{filename}"
+                # The source overlay is created now so that the pause only has
+                # to open it (blockdev-snapshot-sync mode=existing).
+                source_location = location(source_storage)
+                overlay_name = (
+                    f"vm-{target.source_vmid}-disk-{index}.hotclone-{stamp}-{token}.qcow2"
+                )
+                overlay_path = source_location.image_dir(target.source_vmid) / overlay_name
+                _create_overlay(source_path, fmt, overlay_path)
+                created_paths.append(overlay_path)
 
-            if not source_volumes:
-                raise CloneError(f"source VM {target.source_vmid} has no qcow2 disks")
+                disks.append(
+                    PreparedDisk(
+                        key=key,
+                        volume=volume,
+                        path=source_path,
+                        format=fmt,
+                        storage=source_storage,
+                        index=index,
+                        target_volume=target_location.volume_id(target.target_vmid, filename),
+                        source_overlay=overlay_path,
+                        source_overlay_volume=source_location.volume_id(
+                            target.source_vmid, overlay_name
+                        ),
+                        overlay_node=f"hc-{token}-{index}",
+                    )
+                )
+
+            if not disks:
+                raise CloneError(f"source VM {target.source_vmid} has no disks to clone")
 
             target_config = pveconfig.build_target_config(
-                target.source_vmid, target, target_volumes
+                target.source_vmid,
+                target,
+                {disk.key: disk.target_volume for disk in disks},
             )
             pveconfig.write_config(target.target_vmid, target_config)
             if target.pool:
@@ -189,14 +221,7 @@ def _prepare(plan: ClonePlan, prepared: list[PreparedClone]) -> None:
                 PreparedClone(
                     target=target,
                     source_config=source_config,
-                    source_volumes=source_volumes,
-                    source_paths=source_paths,
-                    source_storages=source_storages,
-                    source_storage_paths=source_storage_paths,
-                    source_nodes=source_nodes,
-                    source_indexes=source_indexes,
-                    target_volumes=target_volumes,
-                    source_storage=source_storage,
+                    disks=disks,
                     target_storage=target_storage,
                     started_at=time.monotonic(),
                 )
@@ -205,10 +230,7 @@ def _prepare(plan: ClonePlan, prepared: list[PreparedClone]) -> None:
             if pool_added and target.pool:
                 proxmox.pool_remove(target.pool, target.target_vmid)
             for path in created_paths:
-                try:
-                    path.unlink()
-                except OSError:
-                    pass
+                _unlink_quietly(path)
             config_path = pveconfig.config_path(target.target_vmid)
             if config_path.exists():
                 config_path.unlink()
@@ -237,8 +259,8 @@ def _start_migrations(prepared: list[PreparedClone]) -> None:
     for prep in prepared:
         qmp = QMPClient(prep.target.source_vmid)
         prep.qmp = qmp
-        for key, source_path in prep.source_paths.items():
-            prep.source_nodes[key] = _find_qcow_node(qmp, source_path)
+        for disk in prep.disks:
+            disk.node = _find_format_node(qmp, disk.path)
         qmp.command(
             "migrate-set-capabilities",
             capabilities=[{"capability": "pause-before-switchover", "state": True}],
@@ -268,42 +290,30 @@ def _wait_for_pre_switchover(prepared: list[PreparedClone]) -> None:
 
 
 def _freeze_sources(prepared: list[PreparedClone]) -> None:
-    stamp = int(time.time())
-    token = uuid.uuid4().hex[:8]
+    """Move every source onto its pre-created overlay, freezing its disks.
+
+    Each disk is marked frozen as soon as its snapshot succeeds, so a failure
+    part-way through still rewrites the config of every disk already moved.
+    """
     for prep in prepared:
         assert prep.qmp is not None
-        replacements: dict[str, str] = {}
-        for key, source_path in prep.source_paths.items():
-            node = prep.source_nodes[key]
-            index = prep.source_indexes[key]
-            filename = (
-                f"vm-{prep.target.source_vmid}-disk-{index}.hotclone-{stamp}-{token}.qcow2"
-            )
-            snapshot_path = (
-                Path(prep.source_storage_paths[key])
-                / "images"
-                / str(prep.target.source_vmid)
-                / filename
-            )
+        for disk in prep.disks:
             snapshot_started = time.monotonic()
             prep.qmp.command(
                 "blockdev-snapshot-sync",
                 **{
-                    "node-name": node,
-                    "snapshot-file": str(snapshot_path),
-                    "snapshot-node-name": f"hc-{token}-{index}",
+                    "node-name": disk.node,
+                    "snapshot-file": str(disk.source_overlay),
+                    "snapshot-node-name": disk.overlay_node,
                     "format": "qcow2",
-                    "mode": "absolute-paths",
+                    "mode": "existing",
                 },
             )
+            disk.frozen = True
             snapshot_ms = int((time.monotonic() - snapshot_started) * 1000)
             print(
-                f"  freeze {prep.target.source_vmid} {key}: snapshot={snapshot_ms}ms"
+                f"  freeze {prep.target.source_vmid} {disk.key}: snapshot={snapshot_ms}ms"
             )
-            replacements[key] = (
-                f"{prep.source_storages[key]}:{prep.target.source_vmid}/{filename}"
-            )
-        prep.source_replacements = replacements
         prep.frozen_at = time.monotonic()
 
 
@@ -316,9 +326,10 @@ def _rewrite_source_configs(prepared: list[PreparedClone]) -> None:
     back to the frozen backing file.
     """
     for prep in prepared:
-        if not prep.source_replacements or prep.config_rewritten:
+        replacements = prep.source_replacements
+        if not replacements or prep.config_rewritten:
             continue
-        pveconfig.rewrite_source_disk(prep.target.source_vmid, prep.source_replacements)
+        pveconfig.rewrite_source_disk(prep.target.source_vmid, replacements)
         prep.config_rewritten = True
 
 
@@ -392,6 +403,10 @@ def _rollback(prepared: list[PreparedClone]) -> None:
             qmp.close()
             prep.qmp = None
 
+        for disk in prep.disks:
+            if not disk.frozen:
+                _unlink_quietly(disk.source_overlay)
+
     for prep in prepared:
         vmid = prep.target.target_vmid
         if not prep.target_started and not proxmox.vm_exists(vmid):
@@ -425,19 +440,17 @@ def _migration_status(prep: PreparedClone) -> str:
     return str(response.get("status") or "none")
 
 
-def _find_qcow_node(qmp: QMPClient, path: str) -> str:
+def _find_format_node(qmp: QMPClient, path: str) -> str:
+    """Find the qcow2 or raw format node that sits on ``path``."""
     nodes = qmp.command("query-named-block-nodes").get("return", [])
-    for node in nodes:
-        if node.get("drv") == "qcow2" and node.get("file") == path:
-            name = node.get("node-name")
-            if name:
-                return str(name)
-    for node in nodes:
-        if node.get("drv") == "qcow2" and os.path.basename(path) in str(node.get("file", "")):
-            name = node.get("node-name")
-            if name:
-                return str(name)
-    raise CloneError(f"could not find the qcow2 node for {path}")
+    candidates = [node for node in nodes if node.get("drv") in FORMAT_DRIVERS]
+    for node in candidates:
+        if node.get("file") == path and node.get("node-name"):
+            return str(node["node-name"])
+    for node in candidates:
+        if os.path.basename(path) in str(node.get("file", "")) and node.get("node-name"):
+            return str(node["node-name"])
+    raise CloneError(f"could not find the block node for {path}")
 
 
 def _helper_path() -> Path:
@@ -448,16 +461,6 @@ def _helper_path() -> Path:
             f"(expected {storage.INSTALLED_HELPER})"
         )
     return path
-
-
-def _storage_path(name: str) -> Path:
-    for cfg in proxmox.storage_config():
-        if str(cfg.get("storage")) == name:
-            path = cfg.get("path")
-            if not path:
-                raise CloneError(f"storage {name!r} has no path")
-            return Path(str(path))
-    raise CloneError(f"storage {name!r} does not exist")
 
 
 def _volume_storage(volume: str) -> str:
@@ -474,7 +477,7 @@ def _disk_index(path: str, fallback: int) -> int:
     return fallback
 
 
-def _create_overlay(backing_path: str, dest_path: Path) -> None:
+def _create_overlay(backing_path: str, backing_format: str, dest_path: Path) -> None:
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     if dest_path.exists():
         dest_path.unlink()
@@ -487,7 +490,14 @@ def _create_overlay(backing_path: str, dest_path: Path) -> None:
             "-b",
             backing_path,
             "-F",
-            "qcow2",
+            backing_format,
             str(dest_path),
         ]
     )
+
+
+def _unlink_quietly(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass
