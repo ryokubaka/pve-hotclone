@@ -20,7 +20,7 @@ Each bullet uses a single tag:
 - [Add] **Opt-in lock timeout** — `--lock-timeout SECONDS` on `clone` and `cleanup` gives up after waiting that long (exit code 6). By default a job waits until the conflicting jobs finish.
 - [Fix] **Race-free host checks** — the target-VMID-free and source-running checks now run inside the job lock, so two deploys can no longer both pass them and then collide.
 - [Fix] **Proxmox config lock** — target config creation and the source config rewrite hold Proxmox's per-VM config lock, so they no longer interleave with `qm set` and other Proxmox config writes.
-- [Improve] **In-progress release in the changelog check** — an undated newest release that is newer than the package version is accepted while the release is being built.
+- [Improve] **In-progress release in the changelog check** — an undated newest release that is newer than the package version is accepted while the release is being built, and the release workflow publishes nothing for it, so merging part of a release does not tag it early.
 
 ## [0.1.0] - 2026-12-02
 
