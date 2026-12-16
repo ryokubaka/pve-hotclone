@@ -135,7 +135,7 @@ class NormalizeTests(unittest.TestCase):
             mock.patch.object(normalize, "JOB_POLL_INTERVAL", 0.0),
             mock.patch.object(normalize, "QMPClient", side_effect=lambda vmid: vms[vmid]),
             mock.patch.object(pveconfig, "CONFIG_DIR", self.config_dir),
-            mock.patch.object(pveconfig.os, "chown"),
+            mock.patch.object(pveconfig.os, "fchown"),
             mock.patch.object(locks, "PVE_LOCK_DIR", self.root / "lock"),
             mock.patch.object(storage, "_storage_tables", return_value=(configs, statuses)),
             mock.patch.object(storage.lvm, "lv_info", side_effect=lv_info),

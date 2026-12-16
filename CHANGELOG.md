@@ -15,6 +15,7 @@ Each bullet uses a single tag:
 
 ## [0.2.0] - 2026-12-16
 
+- [Security] **VM config temp files** — config writes create their temporary file owner-only, exclusively, and without following symlinks, and set its owner and final mode before writing. Previously it was created with the default umask (usually world-readable) and tightened only afterwards. New configs still get Proxmox's `root:www-data` `0640`, which pveproxy needs to read them. Resolves CodeQL alert `py/overly-permissive-file`.
 - [Add] **Concurrent deploy queue** — clones and cleanups that share a source or target VMID now wait for each other in arrival order instead of failing or colliding on QMP, migration state, and VM configs. Jobs that share no VMID still run at the same time. A waiting job prints what it is waiting for to the task log.
 - [Add] **Job queue view** — `hotclone queue` and `GET /nodes/{node}/hotclone/queue` list running and waiting jobs with their owner, Proxmox task, VMIDs, and blockers. The API passes the caller and task UPID to the CLI with `--owner` and `--task`.
 - [Add] **Opt-in lock timeout** — `--lock-timeout SECONDS` on `clone` and `cleanup` gives up after waiting that long (exit code 6). By default a job waits until the conflicting jobs finish.
