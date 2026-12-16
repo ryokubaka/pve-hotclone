@@ -11,7 +11,10 @@ hotclone plan --source 111,112,113 --target 201,202,203 [--out plan.json]
                [--bridge vmbr1002] [--tag 10] [--description TEXT]
                [--pool ludus-user2] [--keep-macs] [--json]
 hotclone clone --plan plan.json [--mode baseline|instant] [--dry-run] [--json]
+               [--owner USER] [--task UPID] [--lock-timeout SECONDS]
 hotclone cleanup --vmid 201,202,203 [--force] [--json]
+               [--owner USER] [--task UPID] [--lock-timeout SECONDS]
+hotclone queue [--json]
 ```
 
 Exit codes:
@@ -21,6 +24,30 @@ Exit codes:
 - `3` host is not compatible
 - `4` clone failed; sources resumed and partial targets removed
 - `5` cleanup failed
+- `6` `--lock-timeout` expired while waiting for another job
+
+## Concurrent jobs
+
+`clone` and `cleanup` run as jobs that lock every VMID they touch: the sources
+and the targets. A job that shares a VMID with a running or earlier job waits
+for it and is never rejected for contention. Waiting jobs start in arrival
+order. Jobs that share no VMID run at the same time. `--dry-run` takes no lock.
+
+While a job waits, it prints a line such as
+`hotclone: job 3f2a9c1b7d0e clone-instant by bob@pam is waiting for job 9b1c0e2f4a6d clone-instant by alice@pam (task UPID:...) [running] on VM 111`
+to stderr, which the Proxmox task log shows. It prints the line again every
+10 seconds and when the blocker changes.
+
+The host checks (target VMID free, source running) run after the locks are
+taken. If an earlier job created the same target VMID, the waiting job then
+fails with the usual "target VMID already exists" error.
+
+`hotclone queue` lists the live jobs in queue order with their state
+(`waiting` or `running`), owner, Proxmox task, VMIDs, and blockers. Locks are
+`flock` locks under `/run/lock/hotclone`, and the job registry is
+`/run/hotclone/jobs`, so a crashed job releases its locks and its registry
+entry is dropped. Locks are node-local: a plan always runs on the node that owns
+its sources.
 
 ## Plan format
 
@@ -81,6 +108,7 @@ Ludus range.
 
 ```
 GET    /nodes/{node}/hotclone
+GET    /nodes/{node}/hotclone/queue
 POST   /nodes/{node}/hotclone/check
 POST   /nodes/{node}/hotclone/clone
 DELETE /nodes/{node}/hotclone/cleanup/{vmid}
@@ -96,7 +124,13 @@ whether instant mode is available.
 - `dry_run` (optional): validate and print results without cloning.
 
 `clone` and `cleanup` return a Proxmox task UPID. The task log contains the
-orchestrator output and per-target timings.
+orchestrator output and per-target timings. A task that waits for another job
+stays running and logs what it is waiting for; see Concurrent jobs. The API
+passes the caller as `--owner` and the task UPID as `--task`.
+
+`queue` returns the `hotclone queue --json` array: `id`, `seq`, `kind`
+(`clone-instant`, `clone-baseline`, `cleanup`), `owner`, `task`, `sources`,
+`targets`, `state`, `pid`, `created_at`, `started_at`, and `waiting_on`.
 
 The API module is registered under `/nodes/{node}/hotclone` by adding
 `PVE::API2::HotClone` to `PVE::API2::Nodes`. `install.sh` patches the file

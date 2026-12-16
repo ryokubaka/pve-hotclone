@@ -5,8 +5,9 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 
-from hotclone import __version__, clone, plan as plan_mod, proxmox
+from hotclone import __version__, clone, locks, plan as plan_mod, proxmox
 from hotclone.errors import HotcloneError, ValidationError
 
 
@@ -25,6 +26,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_clone(args)
         if args.command == "cleanup":
             return _cmd_cleanup(args)
+        if args.command == "queue":
+            return _cmd_queue(args)
         parser.print_help()
         return 2
     except HotcloneError as exc:
@@ -68,13 +71,35 @@ def _parser() -> argparse.ArgumentParser:
     clone_cmd.add_argument("--mode", choices=sorted(plan_mod.ALLOWED_MODES), help="override plan mode")
     clone_cmd.add_argument("--dry-run", action="store_true", help="validate and print only")
     clone_cmd.add_argument("--json", action="store_true", help="print JSON results")
+    _add_job_args(clone_cmd)
 
     cleanup = sub.add_parser("cleanup", help="stop and destroy target VMIDs")
     cleanup.add_argument("--vmid", required=True, help="comma-separated VMIDs")
     cleanup.add_argument("--force", action="store_true", help="continue after errors")
     cleanup.add_argument("--json", action="store_true", help="print JSON results")
+    _add_job_args(cleanup)
+
+    queue = sub.add_parser("queue", help="list running and waiting hotclone jobs")
+    queue.add_argument("--json", action="store_true", help="print JSON")
 
     return parser
+
+
+def _add_job_args(cmd: argparse.ArgumentParser) -> None:
+    cmd.add_argument("--owner", help="who started the job, shown in the queue (default: $SUDO_USER or $USER)")
+    cmd.add_argument("--task", help="Proxmox task UPID, shown in the queue")
+    cmd.add_argument(
+        "--lock-timeout",
+        type=float,
+        help="give up after waiting this many seconds for other jobs (default: wait until they finish)",
+    )
+
+
+def _lock_options(args: argparse.Namespace) -> clone.LockOptions:
+    timeout = args.lock_timeout
+    if timeout is not None and timeout <= 0:
+        raise ValidationError("--lock-timeout must be positive")
+    return clone.LockOptions(owner=args.owner, task=args.task, timeout=timeout)
 
 
 def _cmd_check(args: argparse.Namespace) -> int:
@@ -140,10 +165,11 @@ def _cmd_clone(args: argparse.Namespace) -> int:
         plan.mode = args.mode
         plan.validate()
 
+    lock = _lock_options(args)
     if plan.mode == "baseline":
-        results = clone.clone_baseline(plan, dry_run=args.dry_run)
+        results = clone.clone_baseline(plan, dry_run=args.dry_run, lock=lock)
     else:
-        results = clone.clone_instant(plan, dry_run=args.dry_run)
+        results = clone.clone_instant(plan, dry_run=args.dry_run, lock=lock)
 
     payload = [result.to_dict() for result in results]
     if args.json:
@@ -162,12 +188,32 @@ def _cmd_clone(args: argparse.Namespace) -> int:
 
 def _cmd_cleanup(args: argparse.Namespace) -> int:
     vmids = _parse_vmids(args.vmid, "vmid")
-    results = clone.cleanup(vmids, force=args.force)
+    results = clone.cleanup(vmids, force=args.force, lock=_lock_options(args))
     if args.json:
         print(json.dumps(results, indent=2))
     else:
         for row in results:
             print(f"  {row['vmid']}: {row['status']}")
+    return 0
+
+
+def _cmd_queue(args: argparse.Namespace) -> int:
+    jobs = locks.list_jobs()
+    if args.json:
+        # Proxmox's return schema treats optional fields as absent, not null.
+        rows = [{k: v for k, v in job.to_dict().items() if v is not None} for job in jobs]
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not jobs:
+        print("no hotclone jobs")
+        return 0
+    now = time.time()
+    for job in jobs:
+        since = job.started_at if job.started_at is not None else job.created_at
+        vms = ",".join(str(v) for v in sorted(job.vmids))
+        print(f"  {job.describe()}: {job.state} for {now - since:.0f}s, VMs {vms}")
+        for blocker in job.waiting_on:
+            print(f"    waiting for {blocker}")
     return 0
 
 

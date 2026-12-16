@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from hotclone import pveconfig
+from hotclone import locks, pveconfig
 from hotclone.plan import CloneTarget, NetOverride
 
 
@@ -35,6 +35,9 @@ class TargetConfigTests(unittest.TestCase):
         self.chown_patcher = mock.patch.object(pveconfig.os, "chown")
         self.chown_patcher.start()
         self.addCleanup(self.chown_patcher.stop)
+        self.lock_patcher = mock.patch.object(locks, "PVE_LOCK_DIR", self.config_dir / "lock")
+        self.lock_patcher.start()
+        self.addCleanup(self.lock_patcher.stop)
         (self.config_dir / "111.conf").write_text(SOURCE_CONFIG, encoding="utf-8")
 
     def test_target_config_preserves_non_volume_entries(self):

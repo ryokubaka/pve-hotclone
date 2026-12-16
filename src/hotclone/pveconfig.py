@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
+from hotclone import locks
 from hotclone.errors import HostError, ValidationError
 from hotclone.plan import CloneTarget
 
@@ -118,7 +119,8 @@ def write_config(vmid: int, config: dict[str, str]) -> None:
         if key == "description":
             continue
         lines.append(f"{key}: {value}")
-    _write_text(path, "\n".join(lines) + "\n")
+    with locks.pve_config_lock(vmid):
+        _write_text(path, "\n".join(lines) + "\n")
 
 
 def disk_keys(config: dict[str, str]) -> list[str]:
@@ -204,6 +206,11 @@ def rewrite_source_disk(source_vmid: int, replacements: dict[str, str]) -> None:
     This is a line edit rather than a full rewrite: comments, ``[PENDING]``
     entries and any keys hotclone does not understand are preserved.
     """
+    with locks.pve_config_lock(source_vmid):
+        _rewrite_source_disk_locked(source_vmid, replacements)
+
+
+def _rewrite_source_disk_locked(source_vmid: int, replacements: dict[str, str]) -> None:
     path = config_path(source_vmid)
     try:
         text = path.read_text(encoding="utf-8")

@@ -74,6 +74,9 @@ default; `--keep-macs` copies the source MACs.
 - On failure, resume every paused source and destroy every partial target.
 - Rewrite the source config for any disk already frozen, even on failure.
 - Never run a shell string. Use argument lists.
+- Serialize concurrent clones and cleanups that share a source or target VMID.
+  A second request waits, with a visible waiting status, and is never rejected
+  for contention.
 
 ### Compatibility
 
@@ -86,10 +89,11 @@ default; `--keep-macs` copies the source MACs.
 
 ### Interfaces
 
-- CLI: `check`, `plan`, `clone`, `cleanup`, `version`.
+- CLI: `check`, `plan`, `clone`, `cleanup`, `queue`, `version`.
 - Proxmox API: `POST /nodes/{node}/hotclone/clone`,
   `POST /nodes/{node}/hotclone/check`,
-  `DELETE /nodes/{node}/hotclone/cleanup/{vmid}`.
+  `DELETE /nodes/{node}/hotclone/cleanup/{vmid}`,
+  `GET /nodes/{node}/hotclone/queue`.
 - Proxmox task integration: the API returns a task UPID and the task log
   contains per-target timings.
 - Stable JSON output and exit codes.

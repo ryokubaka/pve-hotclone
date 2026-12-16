@@ -82,7 +82,12 @@ hotclone plan --source 111,112,113 --target 201,202,203 --out plan.json
 hotclone clone --plan plan.json --mode baseline
 hotclone clone --plan plan.json --mode instant
 hotclone cleanup --vmid 201,202,203
+hotclone queue
 ```
+
+Concurrent clones and cleanups that share a source or target VMID wait for
+each other in arrival order; none is rejected for contention. `hotclone queue`
+shows who is running and who is waiting. See [docs/api.md](docs/api.md).
 
 `hotclone plan` reads the source VM configs and writes a clone plan. The plan
 is JSON and can be edited before cloning: target VMIDs, names, descriptions,

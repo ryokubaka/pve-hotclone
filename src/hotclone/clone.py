@@ -6,7 +6,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from hotclone import proxmox, storage
+from hotclone import locks, proxmox, storage
 from hotclone.errors import CleanupError, CloneError, HostError, ValidationError
 from hotclone.plan import ClonePlan, NetOverride
 
@@ -136,32 +136,60 @@ def validate_plan_for_host(plan: ClonePlan, check: HostCheck) -> list[str]:
     return warnings
 
 
-def clone_baseline(plan: ClonePlan, dry_run: bool = False) -> list[CloneResult]:
-    """Clone with `qm clone` and start. This is the orchestration baseline."""
+@dataclass
+class LockOptions:
+    """Who is asking, for the job queue, and how long to wait for other jobs.
+
+    ``timeout`` of ``None`` waits until the conflicting jobs finish.
+    """
+
+    owner: str | None = None
+    task: str | None = None
+    timeout: float | None = None
+
+
+def _plan_lock(plan: ClonePlan, kind: str, lock: LockOptions | None):
+    opts = lock or LockOptions()
+    return locks.job_lock(
+        kind,
+        sources=[target.source_vmid for target in plan.targets],
+        targets=[target.target_vmid for target in plan.targets],
+        owner=opts.owner,
+        task=opts.task,
+        timeout=opts.timeout,
+    )
+
+
+def _validated(plan: ClonePlan) -> None:
     check = check_host()
     warnings = validate_plan_for_host(plan, check)
-    if warnings:
-        for warning in warnings:
-            print(f"warning: {warning}")
+    for warning in warnings:
+        print(f"warning: {warning}")
 
+
+def clone_baseline(
+    plan: ClonePlan, dry_run: bool = False, lock: LockOptions | None = None
+) -> list[CloneResult]:
+    """Clone with `qm clone` and start. This is the orchestration baseline.
+
+    The host checks run inside the job lock, so another hotclone job cannot
+    create a target VMID or use a source between the check and the clone.
+    """
+    if dry_run:
+        _validated(plan)
+        return _dry_run_results(plan)
+    with _plan_lock(plan, "clone-baseline", lock):
+        _validated(plan)
+        return _clone_baseline_locked(plan)
+
+
+def _clone_baseline_locked(plan: ClonePlan) -> list[CloneResult]:
     results: list[CloneResult] = []
     created: list[int] = []
 
     try:
         for target in plan.targets:
             started = time.monotonic()
-            if dry_run:
-                results.append(
-                    CloneResult(
-                        target_vmid=target.target_vmid,
-                        source_vmid=target.source_vmid,
-                        name=target.name,
-                        ok=True,
-                        elapsed_ms=0,
-                    )
-                )
-                continue
-
             target_storage = target.storage or plan.storage
             proxmox.qm_clone(
                 target.source_vmid,
@@ -213,29 +241,21 @@ def clone_baseline(plan: ClonePlan, dry_run: bool = False) -> list[CloneResult]:
     return results
 
 
-def clone_instant(plan: ClonePlan, dry_run: bool = False) -> list[CloneResult]:
+def clone_instant(
+    plan: ClonePlan, dry_run: bool = False, lock: LockOptions | None = None
+) -> list[CloneResult]:
     """Clone from the running source without a guest boot.
 
     Uses QEMU live migration with pause-before-switchover plus external qcow2
     snapshots taken at the pause. See hotclone.qemu_instant.
-    """
-    check = check_host()
-    warnings = validate_plan_for_host(plan, check)
-    if warnings:
-        for warning in warnings:
-            print(f"warning: {warning}")
 
+    The job lock covers the host checks and the whole clone: each source has
+    one QMP connection and one migration at a time, and its config is rewritten
+    at the freeze.
+    """
     if dry_run:
-        return [
-            CloneResult(
-                target_vmid=target.target_vmid,
-                source_vmid=target.source_vmid,
-                name=target.name,
-                ok=True,
-                elapsed_ms=0,
-            )
-            for target in plan.targets
-        ]
+        _validated(plan)
+        return _dry_run_results(plan)
 
     try:
         from hotclone.qemu_instant import clone_set
@@ -244,10 +264,36 @@ def clone_instant(plan: ClonePlan, dry_run: bool = False) -> list[CloneResult]:
             "instant mode is not available in this build; use --mode baseline"
         ) from exc
 
-    return clone_set(plan)
+    with _plan_lock(plan, "clone-instant", lock):
+        _validated(plan)
+        return clone_set(plan)
 
 
-def cleanup(vmids: list[int], force: bool = False) -> list[dict[str, Any]]:
+def _dry_run_results(plan: ClonePlan) -> list[CloneResult]:
+    return [
+        CloneResult(
+            target_vmid=target.target_vmid,
+            source_vmid=target.source_vmid,
+            name=target.name,
+            ok=True,
+            elapsed_ms=0,
+        )
+        for target in plan.targets
+    ]
+
+
+def cleanup(
+    vmids: list[int], force: bool = False, lock: LockOptions | None = None
+) -> list[dict[str, Any]]:
+    """Stop and destroy VMIDs, waiting for any job still cloning them."""
+    opts = lock or LockOptions()
+    with locks.job_lock(
+        "cleanup", targets=vmids, owner=opts.owner, task=opts.task, timeout=opts.timeout
+    ):
+        return _cleanup_locked(vmids, force)
+
+
+def _cleanup_locked(vmids: list[int], force: bool) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     errors: list[str] = []
     for vmid in vmids:

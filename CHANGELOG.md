@@ -13,7 +13,14 @@ Each bullet uses a single tag:
 - **[Remove]** — Removed capability
 - **[Breaking]** — Breaking change
 
-## Unreleased
+## [0.2.0]
+
+- [Add] **Concurrent deploy queue** — clones and cleanups that share a source or target VMID now wait for each other in arrival order instead of failing or colliding on QMP, migration state, and VM configs. Jobs that share no VMID still run at the same time. A waiting job prints what it is waiting for to the task log.
+- [Add] **Job queue view** — `hotclone queue` and `GET /nodes/{node}/hotclone/queue` list running and waiting jobs with their owner, Proxmox task, VMIDs, and blockers. The API passes the caller and task UPID to the CLI with `--owner` and `--task`.
+- [Add] **Opt-in lock timeout** — `--lock-timeout SECONDS` on `clone` and `cleanup` gives up after waiting that long (exit code 6). By default a job waits until the conflicting jobs finish.
+- [Fix] **Race-free host checks** — the target-VMID-free and source-running checks now run inside the job lock, so two deploys can no longer both pass them and then collide.
+- [Fix] **Proxmox config lock** — target config creation and the source config rewrite hold Proxmox's per-VM config lock, so they no longer interleave with `qm set` and other Proxmox config writes.
+- [Improve] **In-progress release in the changelog check** — an undated newest release that is newer than the package version is accepted while the release is being built.
 
 ## [0.1.0] - 2026-12-02
 

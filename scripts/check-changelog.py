@@ -8,6 +8,9 @@ Checks:
   bullets copied from older releases.
 - `pyproject.toml` (`version`) and `src/hotclone/__init__.py` (`__version__`)
   match the newest versioned release in `CHANGELOG.md`.
+- An undated newest release that is newer than the package version is a release
+  in progress: it needs no date yet, and the package versions must match the
+  newest dated release instead. Dating it and bumping the versions finishes it.
 - When `HC_CI_DIFF_BASE` is set (PRs), any product code edit must also add a
   tagged bullet to `CHANGELOG.md`.
 """
@@ -76,6 +79,23 @@ def main() -> int:
     if not releases:
         problems.append("CHANGELOG.md: no versioned release headers found")
 
+    pyproject_text = read_text(root / "pyproject.toml")
+    m_py = re.search(r'(?m)^version\s*=\s*"([^"]+)"', pyproject_text)
+    init_text = read_text(root / "src" / "hotclone" / "__init__.py")
+    m_init = re.search(r'(?m)^__version__\s*=\s*"([^"]+)"', init_text)
+    versions = {
+        "pyproject.toml": m_py.group(1) if m_py else None,
+        "src/hotclone/__init__.py": m_init.group(1) if m_init else None,
+    }
+    package_version = versions["pyproject.toml"]
+    in_progress = bool(
+        len(releases) > 1
+        and not releases[0]["date"]
+        and package_version
+        and re.fullmatch(r"\d+\.\d+\.\d+", package_version)
+        and semver(releases[0]["version"]) > semver(package_version)
+    )
+
     seen_versions: set[str] = set()
     for index, release in enumerate(releases):
         ver = release["version"]
@@ -88,7 +108,7 @@ def main() -> int:
                 problems.append(
                     f"CHANGELOG.md:{release['line']}: {ver} must be newer than {nxt} (newest first)"
                 )
-        if not release["date"]:
+        if not release["date"] and not (index == 0 and in_progress):
             problems.append(f"CHANGELOG.md:{release['line']}: {ver} is missing YYYY-MM-DD date")
 
         strict = index == 0
@@ -134,18 +154,11 @@ def main() -> int:
             if bullet["text"] in older:
                 problems.append(f"CHANGELOG.md:{bullet['line']}: copied from an older release")
 
-        pyproject_text = read_text(root / "pyproject.toml")
-        m_py = re.search(r'(?m)^version\s*=\s*"([^"]+)"', pyproject_text)
-        init_text = read_text(root / "src" / "hotclone" / "__init__.py")
-        m_init = re.search(r'(?m)^__version__\s*=\s*"([^"]+)"', init_text)
-        versions = {
-            "pyproject.toml": m_py.group(1) if m_py else None,
-            "src/hotclone/__init__.py": m_init.group(1) if m_init else None,
-        }
+        expected = releases[1]["version"] if in_progress else newest["version"]
         for where, found in versions.items():
-            if found != newest["version"]:
+            if found != expected:
                 problems.append(
-                    f"{where}: version {found or '(missing)'} does not match CHANGELOG {newest['version']}"
+                    f"{where}: version {found or '(missing)'} does not match CHANGELOG {expected}"
                 )
 
     if unreleased is not None:
@@ -209,7 +222,8 @@ def main() -> int:
             print(f"  {problem}", file=sys.stderr)
         return 1
 
-    print(f"Changelog: ok ({len(releases)} release(s), newest {releases[0]['version']})")
+    state = " in progress" if in_progress else ""
+    print(f"Changelog: ok ({len(releases)} release(s), newest {releases[0]['version']}{state})")
     return 0
 
 

@@ -102,6 +102,30 @@ stale clock is not ready: Windows domain logins fail when clocks differ by more
 than five minutes. Some Linux guests lack `/sbin/hwclock`; the agent still sets
 the system clock, so that error is treated as benign.
 
+## Concurrent jobs
+
+Two deploys can arrive at the same time, from the same or different sources.
+Each clone or cleanup is a job that holds an exclusive `flock` lock on every
+VMID it touches until it finishes:
+
+- a source has one QMP connection and one migration at a time, and its config
+  is rewritten at the freeze;
+- a target VMID is created, started, or destroyed by one job at a time.
+
+A job that needs a busy VMID waits instead of failing. Waiters are served in
+arrival order among jobs that share a VMID, so a large set cannot be starved by
+a stream of small ones. Locks are taken in ascending VMID order, so overlapping
+sets cannot deadlock. The host checks run after the locks are taken, so the
+target-VMID-free and source-running checks cannot race another job.
+
+Config writes also hold Proxmox's own per-VM config lock
+(`/var/lock/qemu-server/lock-<vmid>.conf`) for the duration of the write only,
+because `vm_start` takes the same lock.
+
+A small job registry in `/run/hotclone/jobs` records each job's state and
+blockers for `hotclone queue` and `GET /nodes/{node}/hotclone/queue`. Entries
+from dead processes are dropped when the registry is read.
+
 ## Failure handling
 
 If any step fails, the orchestrator:
