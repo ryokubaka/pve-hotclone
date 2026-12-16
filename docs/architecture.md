@@ -84,6 +84,21 @@ asks the backend and does not assume directory storage. Each disk is marked
 frozen as soon as its snapshot succeeds, so a failure part-way through the
 freeze still rewrites the source config for the disks already moved.
 
+| Storage type | Backend | Overlays |
+|---|---|---|
+| `dir` | `DirBackend` | `<path>/images/<vmid>/` |
+| `cifs`, `nfs` | `NetworkFileBackend` | `<path or /mnt/pve/<storage>>/images/<vmid>/` |
+
+A storage must include VM disk images in its content.
+
+On CIFS and NFS, QEMU's image locks become SMB or NFS byte-range locks. The
+source and every target open the frozen image read-only with shared locks,
+which Samba and most NAS servers accept. If a server rejects them (`Failed to
+get shared "write" lock` or `ENOLCK`), mount the share with `nobrl` (CIFS
+`options nobrl` in `storage.cfg`). Reads that miss an overlay go to the frozen
+image over the network, and each clone adds one layer to the source's chain, so
+long chains on network storage read more slowly.
+
 ## Target identity
 
 The orchestrator rewrites:

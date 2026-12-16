@@ -25,7 +25,7 @@ HELPER_ENV = "HOTCLONE_HELPER"
 INSTALLED_HELPER = Path("/usr/local/lib/hotclone/start-incoming.pl")
 REPO_HELPER = Path(__file__).resolve().parents[2] / "scripts" / "hotclone-start-incoming.pl"
 
-SNAPSHOT_CAPABLE_TYPES = {"dir", "lvmthin", "zfspool", "rbd", "btrfs"}
+SNAPSHOT_CAPABLE_TYPES = {"dir", "cifs", "nfs", "lvmthin", "zfspool", "rbd", "btrfs"}
 
 
 class StorageBackend:
@@ -68,9 +68,28 @@ class DirBackend(FileBackend):
     types = frozenset({"dir"})
 
 
+class NetworkFileBackend(FileBackend):
+    """CIFS and NFS storages: directory storages on a mount Proxmox manages.
+
+    Proxmox mounts them at ``/mnt/pve/<storage>`` unless ``path`` is set.
+    QEMU's image locks become SMB or NFS byte-range locks there; the source and
+    every target open the frozen image read-only with shared locks.
+    """
+
+    types = frozenset({"cifs", "nfs"})
+    mount_root = Path("/mnt/pve")
+
+    def unsupported_reason(self, cfg: dict[str, Any]) -> str | None:
+        return StorageBackend.unsupported_reason(self, cfg)
+
+    def overlay_dir(self, cfg: dict[str, Any], vmid: int) -> Path:
+        root = Path(str(cfg.get("path") or self.mount_root / str(cfg["storage"])))
+        return root / "images" / str(vmid)
+
+
 BACKENDS: dict[str, StorageBackend] = {
     storage_type: backend
-    for backend in (DirBackend(),)
+    for backend in (DirBackend(), NetworkFileBackend())
     for storage_type in backend.types
 }
 
