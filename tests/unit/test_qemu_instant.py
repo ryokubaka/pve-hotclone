@@ -58,7 +58,7 @@ class FakeQMP:
         self.close()
 
 
-class InstantCloneTests(unittest.TestCase):
+class InstantCloneCase(unittest.TestCase):
     def setUp(self):
         tempdir = tempfile.TemporaryDirectory()
         self.addCleanup(tempdir.cleanup)
@@ -79,13 +79,17 @@ class InstantCloneTests(unittest.TestCase):
         self.written: dict[int, dict] = {}
 
         def run(args, timeout=None, check=True):
-            self.qemu_img.append(args)
-            Path(args[-1]).write_text("qcow2", encoding="utf-8")
+            if args[0] == "qemu-img":
+                self.qemu_img.append(args)
+                Path(args[-1]).write_text("qcow2", encoding="utf-8")
             return mock.Mock(returncode=0, stdout="", stderr="")
 
-        def location(name):
-            cfg = {"storage": name, "type": "dir", "path": str(self.root / name), "content": "images"}
-            return storage.OverlayLocation(storage=name, backend=storage.DirBackend(), cfg=cfg)
+        configs = {
+            "local": {"storage": "local", "type": "dir", "path": str(self.root / "local"), "content": "images"},
+            "ludus": {"storage": "ludus", "type": "cifs", "path": str(self.root / "ludus"), "content": "images"},
+            "local-lvm": {"storage": "local-lvm", "type": "lvmthin", "vgname": "pve", "thinpool": "data", "content": "images"},
+        }
+        statuses = {name: {"name": name, "status": "active"} for name in configs}
 
         def start_targets(prepared):
             for prep in prepared:
@@ -106,7 +110,8 @@ class InstantCloneTests(unittest.TestCase):
             mock.patch.object(qemu_instant.proxmox, "vm_is_running", return_value=True),
             mock.patch.object(qemu_instant.proxmox, "qm_stop"),
             mock.patch.object(qemu_instant.proxmox, "qm_destroy"),
-            mock.patch.object(qemu_instant.storage, "overlay_location", side_effect=location),
+            mock.patch.object(storage, "_storage_tables", return_value=(configs, statuses)),
+            mock.patch.object(qemu_instant.lvm, "lv_info", return_value=None),
             mock.patch.object(qemu_instant, "_start_targets", side_effect=start_targets),
             mock.patch.object(qemu_instant.pveconfig, "read_config", return_value=dict(SOURCE_CONFIG)),
             mock.patch.object(
@@ -121,7 +126,7 @@ class InstantCloneTests(unittest.TestCase):
             ),
             mock.patch.object(
                 qemu_instant.pveconfig,
-                "rewrite_source_disk",
+                "rewrite_disk_volumes",
                 side_effect=lambda vmid, repl: self.rewrites.append(dict(repl)),
             ),
             mock.patch.object(qemu_instant.pveconfig, "config_path", return_value=self.root / "none.conf"),
@@ -137,6 +142,8 @@ class InstantCloneTests(unittest.TestCase):
             targets=[CloneTarget(source_vmid=111, target_vmid=201, name="t1")],
         )
 
+
+class InstantCloneTests(InstantCloneCase):
     def test_clone_qcow2_and_raw_disks(self):
         results = qemu_instant.clone_set(self.plan())
         self.assertEqual([r.target_vmid for r in results], [201])
@@ -196,6 +203,98 @@ class InstantCloneTests(unittest.TestCase):
             with self.assertRaisesRegex(CloneError, "efidisk0 is raw; the live clone needs qcow2"):
                 qemu_instant.clone_set(self.plan())
         self.assertEqual(self.written, {})
+
+
+class LvmThinCloneTests(InstantCloneCase):
+    LV = "/dev/pve/vm-111-disk-0"
+
+    def setUp(self):
+        super().setUp()
+        config = {"name": "src", "virtio0": "local-lvm:vm-111-disk-0,discard=on,size=32G", "scsi1": SOURCE_CONFIG["scsi1"]}
+        FakeQMP.nodes = [
+            {"node-name": "drive-virtio0", "drv": "throttle", "file": "json:{...}"},
+            {"node-name": "f-virtio0", "drv": "raw", "file": self.LV},
+            {"node-name": "f-scsi1", "drv": "raw", "file": self.src1},
+        ]
+        paths = {"local-lvm:vm-111-disk-0": self.LV, "local:111/vm-111-disk-1.raw": self.src1}
+        formats = {self.LV: "raw", self.src1: "raw"}
+        self.states = []
+        for patcher in (
+            mock.patch.object(qemu_instant.pveconfig, "read_config", return_value=config),
+            mock.patch.object(qemu_instant.proxmox, "volume_path", side_effect=paths.__getitem__),
+            mock.patch.object(qemu_instant.proxmox, "disk_format", side_effect=formats.__getitem__),
+            mock.patch.object(qemu_instant.normalize, "run", side_effect=self.states.append),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def plan(self):
+        return ClonePlan(
+            node="ludus",
+            storage="local-lvm",
+            targets=[CloneTarget(source_vmid=111, target_vmid=201, name="t1")],
+        )
+
+    def test_lvm_disk_freezes_onto_scratch_and_is_normalized(self):
+        results = qemu_instant.clone_set(self.plan())
+        self.assertEqual(results[0].warnings, [])
+
+        # The LVM disk freezes onto scratch overlays (local); the file disk
+        # stays on its own storage because local-lvm cannot hold overlays.
+        self.assertEqual(
+            self.written[201]["disks"],
+            {"virtio0": "local:201/vm-201-disk-0.qcow2", "scsi1": "local:201/vm-201-disk-1.qcow2"},
+        )
+        lvm_overlay = [a for a in self.qemu_img if a[-1].endswith("vm-201-disk-0.qcow2")][0]
+        self.assertEqual(lvm_overlay[lvm_overlay.index("-b") + 1], self.LV)
+        self.assertEqual(lvm_overlay[lvm_overlay.index("-F") + 1], "raw")
+        self.assertTrue(self.rewrites[0]["virtio0"].startswith("local:111/vm-111-disk-0.hotclone-"))
+
+        [state] = self.states
+        [disk] = state.disks
+        self.assertEqual((state.source_vmid, state.target_vmid), (111, 201))
+        self.assertEqual(disk.key, "virtio0")
+        self.assertEqual(disk.origin_volume, "local-lvm:vm-111-disk-0")
+        self.assertEqual(disk.target_volume, "local-lvm:vm-201-disk-0")
+        self.assertEqual((disk.target_vg, disk.target_lv), ("pve", "vm-201-disk-0"))
+        self.assertEqual(disk.target_overlay_volume, "local:201/vm-201-disk-0.qcow2")
+        self.assertEqual(disk.source_overlay_volume, self.rewrites[0]["virtio0"])
+
+    def test_scratch_storage_from_plan(self):
+        plan = self.plan()
+        plan.scratch_storage = "ludus"
+        qemu_instant.clone_set(plan)
+        self.assertEqual(self.written[201]["disks"]["virtio0"], "ludus:201/vm-201-disk-0.qcow2")
+        self.assertTrue(self.rewrites[0]["virtio0"].startswith("ludus:111/"))
+
+    def test_normalize_failure_is_a_warning(self):
+        with mock.patch.object(
+            qemu_instant.normalize, "run", side_effect=qemu_instant.normalize.NormalizeError("pool full")
+        ):
+            results = qemu_instant.clone_set(self.plan())
+        self.assertTrue(results[0].ok)
+        self.assertEqual(results[0].warnings, ["pool full"])
+
+    def test_existing_native_lv_is_refused(self):
+        existing = storage.lvm.LogicalVolume("pve", "vm-201-disk-0", "Vwi-a-tz--", 1, "data", 0.0, None)
+        with mock.patch.object(qemu_instant.lvm, "lv_info", return_value=existing):
+            with self.assertRaisesRegex(CloneError, "LV pve/vm-201-disk-0 already exists"):
+                qemu_instant.clone_set(self.plan())
+        self.assertEqual(self.written, {})
+
+    def test_rollback_after_partial_freeze_normalizes_frozen_source_disk(self):
+        FakeQMP.fail_snapshot_on = {"f-scsi1"}
+        with self.assertRaisesRegex(CloneError, "snapshot of f-scsi1 failed"):
+            qemu_instant.clone_set(self.plan())
+        qemu_instant.proxmox.qm_destroy.assert_called_once_with(201)
+        [state] = self.states
+        self.assertEqual([d.key for d in state.disks], ["virtio0"])
+
+    def test_failure_before_freeze_needs_no_normalization(self):
+        FakeQMP.nodes = [n for n in FakeQMP.nodes if n["node-name"] != "f-scsi1"]
+        with self.assertRaisesRegex(CloneError, "could not find the block node"):
+            qemu_instant.clone_set(self.plan())
+        self.assertEqual(self.states, [])
 
 
 class HelperTests(unittest.TestCase):

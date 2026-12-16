@@ -8,6 +8,10 @@ storage.
 
 Supported types are listed in ``BACKENDS``. Other types are reported by
 ``hotclone check`` with the reason they are not supported.
+
+Block storages such as LVM-thin cannot hold overlay files. Their disks are
+frozen onto overlays in a scratch file storage, and ``hotclone.normalize``
+moves each VM back onto a native volume after the clone (``normalizes``).
 """
 
 from __future__ import annotations
@@ -17,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
 
-from hotclone import proxmox
+from hotclone import lvm, proxmox
 from hotclone.errors import HostError
 from hotclone.plan import ClonePlan
 
@@ -32,6 +36,8 @@ class StorageBackend:
     """What the live clone needs from one Proxmox storage type."""
 
     types: ClassVar[frozenset[str]] = frozenset()
+    holds_overlay_files: ClassVar[bool] = False
+    normalizes: ClassVar[bool] = False
 
     def unsupported_reason(self, cfg: dict[str, Any]) -> str | None:
         """Why this storage cannot be used, or ``None`` when it can."""
@@ -45,9 +51,15 @@ class StorageBackend:
     def volume_id(self, storage: str, vmid: int, filename: str) -> str:
         raise HostError(f"storage {storage!r} cannot hold qcow2 overlay files")
 
+    def capacity_problem(self, cfg: dict[str, Any]) -> str | None:
+        """Why a clone should not start on this storage right now, if any."""
+        return None
+
 
 class FileBackend(StorageBackend):
     """A storage that holds image files under ``<path>/images/<vmid>/``."""
+
+    holds_overlay_files = True
 
     def unsupported_reason(self, cfg: dict[str, Any]) -> str | None:
         reason = super().unsupported_reason(cfg)
@@ -87,9 +99,71 @@ class NetworkFileBackend(FileBackend):
         return root / "images" / str(vmid)
 
 
+@dataclass
+class NativeDisk:
+    """A target disk on a block storage, created after the clone."""
+
+    storage: str
+    volume: str
+    vg: str
+    lv: str
+
+    @property
+    def path(self) -> str:
+        return f"/dev/{self.vg}/{self.lv}"
+
+
+class LvmThinBackend(StorageBackend):
+    """LVM-thin: raw thin LVs, no overlay files.
+
+    A target disk becomes a thin snapshot of the frozen source LV in the same
+    pool, so it lives in the source disk's storage whatever the plan's storage
+    says. ``mirror_sync`` is ``top``: the snapshot already holds the frozen
+    data, so only the target's own writes are copied onto it.
+    """
+
+    types = frozenset({"lvmthin"})
+    normalizes = True
+    mirror_sync = "top"
+    pool_full_percent = 90.0
+
+    def unsupported_reason(self, cfg: dict[str, Any]) -> str | None:
+        reason = super().unsupported_reason(cfg)
+        if reason:
+            return reason
+        if not cfg.get("vgname") or not cfg.get("thinpool"):
+            return "has no vgname or thinpool"
+        return None
+
+    def lv_name(self, volume: str) -> str:
+        # Linked clones use "base-100-disk-0/vm-111-disk-0"; the LV is the last part.
+        _, _, volname = volume.partition(":")
+        return lvm.check_name(volname.rsplit("/", 1)[-1], "logical volume")
+
+    def native_disk(self, cfg: dict[str, Any], storage: str, vmid: int, index: int) -> NativeDisk:
+        lv = f"vm-{vmid}-disk-{index}"
+        return NativeDisk(storage=storage, volume=f"{storage}:{lv}", vg=str(cfg["vgname"]), lv=lv)
+
+    def provision(self, disk: NativeDisk, origin_volume: str) -> None:
+        lvm.thin_snapshot(disk.vg, self.lv_name(origin_volume), disk.lv)
+
+    def capacity_problem(self, cfg: dict[str, Any]) -> str | None:
+        vg, pool = str(cfg["vgname"]), str(cfg["thinpool"])
+        info = lvm.lv_info(vg, pool)
+        if info is None:
+            return f"thin pool {vg}/{pool} not found"
+        for label, value in (("data", info.data_percent), ("metadata", info.metadata_percent)):
+            if value is not None and value >= self.pool_full_percent:
+                return (
+                    f"thin pool {vg}/{pool} {label} is {value:.1f}% full "
+                    f"(limit {self.pool_full_percent:.0f}%)"
+                )
+        return None
+
+
 BACKENDS: dict[str, StorageBackend] = {
     storage_type: backend
-    for backend in (DirBackend(), NetworkFileBackend())
+    for backend in (DirBackend(), NetworkFileBackend(), LvmThinBackend())
     for storage_type in backend.types
 }
 
@@ -187,8 +261,8 @@ def all_storage() -> list[StorageInfo]:
     return out
 
 
-def overlay_location(name: str) -> OverlayLocation:
-    """Resolve where overlay files for storage ``name`` go."""
+def resolve(name: str) -> tuple[StorageBackend, dict[str, Any]]:
+    """Return the backend and config of a usable storage."""
     configs, _ = _storage_tables()
     cfg = configs.get(name)
     if cfg is None:
@@ -198,7 +272,40 @@ def overlay_location(name: str) -> OverlayLocation:
         raise HostError(f"storage {name!r} cannot be used for a live clone: {reason}")
     backend = backend_for(str(cfg.get("type") or ""))
     assert backend is not None
+    return backend, cfg
+
+
+def overlay_location(name: str) -> OverlayLocation:
+    """Resolve where overlay files for storage ``name`` go."""
+    backend, cfg = resolve(name)
+    if not backend.holds_overlay_files:
+        raise HostError(f"storage {name!r} ({cfg.get('type')}) cannot hold qcow2 overlay files")
     return OverlayLocation(storage=name, backend=backend, cfg=cfg)
+
+
+def scratch_location(scratch_storage: str | None, plan_storage: str) -> OverlayLocation:
+    """Pick the file storage for temporary overlays of block-storage disks.
+
+    An explicit ``scratch_storage`` must hold files. Otherwise use the plan
+    storage when it holds files, then ``local``, then any other active file
+    storage with VM disk images.
+    """
+    if scratch_storage:
+        return overlay_location(scratch_storage)
+    configs, statuses = _storage_tables()
+    others = sorted(name for name in configs if name not in {plan_storage, "local"})
+    for name in [plan_storage, "local", *others]:
+        cfg = configs.get(name)
+        if cfg is None or statuses.get(name, {}).get("status") != "active":
+            continue
+        backend = backend_for(str(cfg.get("type") or ""))
+        if backend is None or not backend.holds_overlay_files or _unsupported_reason(cfg):
+            continue
+        return OverlayLocation(storage=name, backend=backend, cfg=cfg)
+    raise HostError(
+        "no active file storage with VM disk images for temporary overlays; "
+        "set scratch_storage in the plan (hotclone plan --scratch-storage)"
+    )
 
 
 def incoming_helper_path() -> Path | None:
@@ -231,6 +338,7 @@ def validate_plan_storage(
             storage_names.add(target.storage)
 
     configs, statuses = _storage_tables()
+    needs_scratch = False
     for name in sorted(storage_names):
         cfg = configs.get(name)
         if cfg is None:
@@ -240,6 +348,19 @@ def validate_plan_storage(
             raise HostError(f"storage {name!r} is not active")
         if not info.supported:
             raise HostError(f"storage {name!r} ({info.type}) cannot be used for a live clone: {info.reason}")
+        backend = backend_for(info.type)
+        assert backend is not None
+        problem = backend.capacity_problem(cfg)
+        if problem:
+            raise HostError(f"storage {name!r}: {problem}")
+        if backend.normalizes and name in (source_storages or ()):
+            needs_scratch = True
+
+    if needs_scratch:
+        scratch = scratch_location(plan.scratch_storage, plan.storage)
+        info = _storage_info(scratch.cfg, statuses.get(scratch.storage, {}))
+        if not info.active:
+            raise HostError(f"scratch storage {scratch.storage!r} is not active")
 
     if require_instant:
         if not instant_available():

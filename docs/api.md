@@ -6,7 +6,8 @@
 hotclone version
 hotclone check [--json]
 hotclone plan --source 111,112,113 --target 201,202,203 [--out plan.json]
-               [--mode baseline|instant] [--storage local] [--node ludus]
+               [--mode baseline|instant] [--storage local] [--scratch-storage local]
+               [--node ludus]
                [--name-prefix PREFIX] [--name-suffix SUFFIX]
                [--bridge vmbr1002] [--tag 10] [--description TEXT]
                [--pool ludus-user2] [--keep-macs] [--json]
@@ -15,6 +16,8 @@ hotclone clone --plan plan.json [--mode baseline|instant] [--dry-run] [--json]
 hotclone cleanup --vmid 201,202,203 [--force] [--json]
                [--owner USER] [--task UPID] [--lock-timeout SECONDS]
 hotclone queue [--json]
+hotclone normalize [--vmid 201,202] [--json]
+               [--owner USER] [--task UPID] [--lock-timeout SECONDS]
 ```
 
 Exit codes:
@@ -25,10 +28,12 @@ Exit codes:
 - `4` clone failed; sources resumed and partial targets removed
 - `5` cleanup failed
 - `6` `--lock-timeout` expired while waiting for another job
+- `7` `normalize` could not move a clone onto its LVM volumes; both VMs keep
+  running on their scratch overlays
 
 ## Concurrent jobs
 
-`clone` and `cleanup` run as jobs that lock every VMID they touch: the sources
+`clone`, `cleanup`, and `normalize` run as jobs that lock every VMID they touch: the sources
 and the targets. A job that shares a VMID with a running or earlier job waits
 for it and is never rejected for contention. Waiting jobs start in arrival
 order. Jobs that share no VMID run at the same time. `--dry-run` takes no lock.
@@ -49,6 +54,17 @@ fails with the usual "target VMID already exists" error.
 entry is dropped. Locks are node-local: a plan always runs on the node that owns
 its sources.
 
+## Normalization
+
+A disk on LVM-thin storage is frozen onto qcow2 overlays in a scratch file
+storage, then normalized: the target moves onto its own thin LV and the source
+moves back onto its original LV (see [architecture](architecture.md#lvm-thin)).
+`clone` normalizes before it returns. If that fails, the clone still succeeds,
+its result has a `warnings` entry, and the work is kept in
+`/var/lib/hotclone/normalize/<target>.json`. `hotclone normalize` (every pending
+clone, or `--vmid`) finishes it; each step is safe to repeat. `hotclone check`
+warns about every clone still pending.
+
 ## Plan format
 
 ```json
@@ -58,6 +74,7 @@ its sources.
   "atomic": true,
   "mode": "instant",
   "storage": "local",
+  "scratch_storage": "local",
   "targets": [
     {
       "source_vmid": 111,
@@ -92,6 +109,14 @@ Rules:
   backend. `hotclone check` lists each storage with the reason it is not
   supported.
 - Source disks must be qcow2 or raw. EFI and TPM state disks must be qcow2.
+- `scratch_storage` is optional and used only for disks on LVM-thin. It must be
+  a file storage (`dir`, `cifs`, `nfs`) with VM disk images in its content. When
+  omitted, hotclone uses `storage` if it holds files, else `local`, else the
+  first other active file storage.
+- A disk on LVM-thin gets its native LV in the source disk's storage, whatever
+  `storage` says: a thin snapshot cannot leave its pool. The LV
+  (`vm-<target>-disk-<n>`) must not exist, and the pool must be under 90% full
+  for data and metadata.
 - `net` entries replace the source NICs in order. Omitted NICs are copied.
 - `name` must be a valid Proxmox VM name.
 - `description` is passed through as-is. It is written as a Proxmox comment line
@@ -115,6 +140,7 @@ GET    /nodes/{node}/hotclone/queue
 POST   /nodes/{node}/hotclone/check
 POST   /nodes/{node}/hotclone/clone
 DELETE /nodes/{node}/hotclone/cleanup/{vmid}
+POST   /nodes/{node}/hotclone/normalize/{vmid}
 ```
 
 `GET /nodes/{node}/hotclone` returns the plugin version, the helper path, and
@@ -126,13 +152,13 @@ whether instant mode is available.
 - `mode` (optional): `baseline` or `instant`, overriding the plan.
 - `dry_run` (optional): validate and print results without cloning.
 
-`clone` and `cleanup` return a Proxmox task UPID. The task log contains the
+`clone`, `cleanup`, and `normalize` return a Proxmox task UPID. The task log contains the
 orchestrator output and per-target timings. A task that waits for another job
 stays running and logs what it is waiting for; see Concurrent jobs. The API
 passes the caller as `--owner` and the task UPID as `--task`.
 
 `queue` returns the `hotclone queue --json` array: `id`, `seq`, `kind`
-(`clone-instant`, `clone-baseline`, `cleanup`), `owner`, `task`, `sources`,
+(`clone-instant`, `clone-baseline`, `cleanup`, `normalize`), `owner`, `task`, `sources`,
 `targets`, `state`, `pid`, `created_at`, `started_at`, and `waiting_on`.
 
 The API module is registered under `/nodes/{node}/hotclone` by adding

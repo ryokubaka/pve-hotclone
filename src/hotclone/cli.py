@@ -28,6 +28,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_cleanup(args)
         if args.command == "queue":
             return _cmd_queue(args)
+        if args.command == "normalize":
+            return _cmd_normalize(args)
         parser.print_help()
         return 2
     except HotcloneError as exc:
@@ -56,6 +58,10 @@ def _parser() -> argparse.ArgumentParser:
     plan.add_argument("--out", default="plan.json", help="plan output path (default: plan.json)")
     plan.add_argument("--mode", choices=sorted(plan_mod.ALLOWED_MODES), default="instant")
     plan.add_argument("--storage", help="target storage (default: source disk storage)")
+    plan.add_argument(
+        "--scratch-storage",
+        help="file storage for temporary overlays when a disk is on LVM (default: the plan storage if it holds files, else local)",
+    )
     plan.add_argument("--node", help="Proxmox node (default: local hostname)")
     plan.add_argument("--name-prefix", default="", help="prefix for target names")
     plan.add_argument("--name-suffix", default="", help="suffix for target names")
@@ -81,6 +87,13 @@ def _parser() -> argparse.ArgumentParser:
 
     queue = sub.add_parser("queue", help="list running and waiting hotclone jobs")
     queue.add_argument("--json", action="store_true", help="print JSON")
+
+    normalize = sub.add_parser(
+        "normalize", help="move clones left on temporary overlays onto their LVM volumes"
+    )
+    normalize.add_argument("--vmid", help="comma-separated target VMIDs (default: every pending one)")
+    normalize.add_argument("--json", action="store_true", help="print JSON results")
+    _add_job_args(normalize)
 
     return parser
 
@@ -145,6 +158,7 @@ def _cmd_plan(args: argparse.Namespace) -> int:
         description=args.description,
         pool=args.pool,
         keep_macs=args.keep_macs,
+        scratch_storage=args.scratch_storage,
     )
     plan.save(args.out)
     if args.json:
@@ -195,6 +209,20 @@ def _cmd_cleanup(args: argparse.Namespace) -> int:
         for row in results:
             print(f"  {row['vmid']}: {row['status']}")
     return 0
+
+
+def _cmd_normalize(args: argparse.Namespace) -> int:
+    vmids = _parse_vmids(args.vmid, "vmid") if args.vmid else None
+    results = clone.normalize_pending(vmids, lock=_lock_options(args))
+    if args.json:
+        print(json.dumps(results, indent=2))
+    else:
+        if not results:
+            print("nothing to normalize")
+        for row in results:
+            line = f"  {row['vmid']}: {row['status']}"
+            print(f"{line}: {row['error']}" if row.get("error") else line)
+    return 0 if all(row["status"] == "done" for row in results) else 7
 
 
 def _cmd_queue(args: argparse.Namespace) -> int:

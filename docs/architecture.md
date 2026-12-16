@@ -88,6 +88,7 @@ freeze still rewrites the source config for the disks already moved.
 |---|---|---|
 | `dir` | `DirBackend` | `<path>/images/<vmid>/` |
 | `cifs`, `nfs` | `NetworkFileBackend` | `<path or /mnt/pve/<storage>>/images/<vmid>/` |
+| `lvmthin` | `LvmThinBackend` | scratch file storage, then normalized onto thin LVs |
 
 A storage must include VM disk images in its content.
 
@@ -126,8 +127,8 @@ the system clock, so that error is treated as benign.
 ## Concurrent jobs
 
 Two deploys can arrive at the same time, from the same or different sources.
-Each clone or cleanup is a job that holds an exclusive `flock` lock on every
-VMID it touches until it finishes:
+Each clone, cleanup, or normalize is a job that holds an exclusive `flock` lock
+on every VMID it touches until it finishes:
 
 - a source has one QMP connection and one migration at a time, and its config
   is rewritten at the freeze;
@@ -147,6 +148,41 @@ A small job registry in `/run/hotclone/jobs` records each job's state and
 blockers for `hotclone queue` and `GET /nodes/{node}/hotclone/queue`. Entries
 from dead processes are dropped when the registry is read.
 
+## LVM-thin
+
+A block storage cannot hold the qcow2 overlays the freeze needs, and the
+target's native volume cannot exist before the freeze. A disk on `lvmthin` is
+therefore cloned in two phases.
+
+1. Freeze. Both overlays go to a scratch file storage (`scratch_storage`, else
+   the plan storage if it holds files, else `local`), backed by the source LV.
+   The freeze is the same as on directory storage.
+2. Normalize, after the clone, while both VMs run (`hotclone.normalize`):
+   - Target: create `vm-<target>-disk-<n>` as a thin snapshot of the frozen
+     source LV (`lvcreate --snapshot --setactivationskip n --activate y`),
+     `blockdev-add` it as a raw node, and `blockdev-mirror` the target overlay
+     onto it with `sync=top` and `copy-mode=write-blocking`. Only the target's
+     own writes are copied. The mirror `replaces` the overlay under Proxmox's
+     throttle node, so I/O limits stay. Then the target config points at the
+     LV, the orphaned overlay node is deleted, and the overlay file is removed.
+   - Source, only after its target no longer reads the frozen LV: an active
+     `block-commit` of the source overlay into the original LV, then the
+     original config entry is restored.
+
+The end state has no backing chains and no scratch files: the source config is
+what it was, and the target has an ordinary thin LV that Proxmox can snapshot,
+migrate, and destroy. A stopped VM is normalized offline with `qemu-img rebase
+-u` and `qemu-img commit`.
+
+Each step checks the VM config and QEMU's block jobs before acting, and adopts a
+job left by an interrupted run, so `hotclone normalize` can be repeated. The
+work is recorded in `/var/lib/hotclone/normalize/<target>.json` until it is
+done. A normalization failure does not fail the clone: both VMs keep running on
+their overlays, which stay valid, and the clone result has a warning.
+
+A clone is refused when the thin pool is over 90% full for data or metadata.
+The mirror writes into the pool while the guests run.
+
 ## Failure handling
 
 If any step fails, the orchestrator:
@@ -154,7 +190,9 @@ If any step fails, the orchestrator:
 - cancels any migration that has not completed;
 - rewrites any source config whose disk was already frozen;
 - resumes every paused source;
-- stops and destroys every partial target.
+- stops and destroys every partial target;
+- normalizes the source back onto its LVM volumes when its LVM disk was already
+  frozen.
 
 The source's active block node changes at the freeze. The config rewrite is
 therefore required even when the clone fails, or a later source restart would

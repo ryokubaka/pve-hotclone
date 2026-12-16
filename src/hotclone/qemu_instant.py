@@ -14,6 +14,10 @@ the source overlay and switches the block graph. Where an overlay file goes and
 how its volume ID is written comes from the storage backend
 (``hotclone.storage``).
 
+A disk on a block storage (LVM-thin) is frozen onto overlays in a scratch file
+storage. After the clone, ``hotclone.normalize`` gives the target a native
+volume and moves the source back onto its original one.
+
 The target is started in incoming-migration mode, receives the source's state at
 the pause, and is resumed together with the source. No guest boot happens.
 
@@ -31,7 +35,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from hotclone import pveconfig, proxmox, storage
+from hotclone import lvm, normalize, pveconfig, proxmox, storage
 from hotclone.clone import CloneResult, source_formats
 from hotclone.errors import CloneError
 from hotclone.plan import ClonePlan, CloneTarget
@@ -53,9 +57,11 @@ class PreparedDisk:
     storage: str
     index: int
     target_volume: str
+    target_overlay: Path
     source_overlay: Path
     source_overlay_volume: str
     overlay_node: str
+    native: storage.NativeDisk | None = None
     node: str | None = None
     frozen: bool = False
 
@@ -81,6 +87,31 @@ class PreparedClone:
         """Config replacements for the disks already frozen at the barrier."""
         return {disk.key: disk.source_overlay_volume for disk in self.disks if disk.frozen}
 
+    def normalize_state(self, *, frozen_only: bool = False) -> normalize.State | None:
+        """What normalization has to do for this clone, or ``None`` when nothing."""
+        disks = [
+            normalize.DiskState(
+                key=disk.key,
+                storage=disk.storage,
+                origin_volume=disk.volume,
+                origin_path=disk.path,
+                source_overlay_volume=disk.source_overlay_volume,
+                source_overlay_path=str(disk.source_overlay),
+                target_overlay_volume=disk.target_volume,
+                target_overlay_path=str(disk.target_overlay),
+                target_volume=disk.native.volume,
+                target_vg=disk.native.vg,
+                target_lv=disk.native.lv,
+            )
+            for disk in self.disks
+            if disk.native is not None and (disk.frozen or not frozen_only)
+        ]
+        if not disks:
+            return None
+        return normalize.State(
+            source_vmid=self.target.source_vmid, target_vmid=self.target.target_vmid, disks=disks
+        )
+
 
 def clone_set(plan: ClonePlan) -> list[CloneResult]:
     """Clone every target in the plan from its running source.
@@ -101,6 +132,7 @@ def clone_set(plan: ClonePlan) -> list[CloneResult]:
         _resume(prepared)
     except Exception as exc:
         _rollback(prepared)
+        _normalize_after_rollback(prepared)
         if isinstance(exc, CloneError):
             raise
         raise CloneError(str(exc)) from exc
@@ -128,7 +160,38 @@ def clone_set(plan: ClonePlan) -> list[CloneResult]:
         )
 
     _sync_clocks(plan)
+    _normalize(prepared, results)
     return results
+
+
+def _normalize(prepared: list[PreparedClone], results: list[CloneResult]) -> None:
+    """Move LVM disks onto native volumes. A failure leaves both VMs working on overlays."""
+    by_target = {result.target_vmid: result for result in results}
+    for prep in prepared:
+        state = prep.normalize_state()
+        if state is None:
+            continue
+        started = time.monotonic()
+        try:
+            normalize.run(state)
+        except normalize.NormalizeError as exc:
+            print(f"warning: {exc}")
+            by_target[prep.target.target_vmid].warnings.append(str(exc))
+        result = by_target[prep.target.target_vmid]
+        if result.timings is not None:
+            result.timings["normalize_ms"] = int((time.monotonic() - started) * 1000)
+
+
+def _normalize_after_rollback(prepared: list[PreparedClone]) -> None:
+    """Put a rolled-back source back on its LVM volumes; its target is gone."""
+    for prep in prepared:
+        state = prep.normalize_state(frozen_only=True)
+        if state is None:
+            continue
+        try:
+            normalize.run(state)
+        except normalize.NormalizeError as exc:
+            print(f"warning: {exc}")
 
 
 def _prepare(plan: ClonePlan, prepared: list[PreparedClone]) -> None:
@@ -150,7 +213,9 @@ def _prepare(plan: ClonePlan, prepared: list[PreparedClone]) -> None:
                     locations[name] = storage.overlay_location(name)
                 return locations[name]
 
-            target_location = location(target_storage)
+            target_backend, _ = storage.resolve(target_storage)
+            target_location = location(target_storage) if target_backend.holds_overlay_files else None
+            scratch: storage.OverlayLocation | None = None
             stamp = int(time.time())
             token = uuid.uuid4().hex[:8]
             disks: list[PreparedDisk] = []
@@ -172,14 +237,39 @@ def _prepare(plan: ClonePlan, prepared: list[PreparedClone]) -> None:
                 index = _disk_index(source_path, disk_number)
                 disk_number += 1
 
+                source_backend, source_cfg = storage.resolve(source_storage)
+                native: storage.NativeDisk | None = None
+                if isinstance(source_backend, storage.LvmThinBackend):
+                    if scratch is None:
+                        scratch = storage.scratch_location(plan.scratch_storage, plan.storage)
+                    native = source_backend.native_disk(
+                        source_cfg, source_storage, target.target_vmid, index
+                    )
+                    if lvm.lv_info(native.vg, native.lv) is not None:
+                        raise CloneError(f"LV {native.vg}/{native.lv} already exists")
+                    if target_storage != source_storage:
+                        print(
+                            f"warning: target VM {target.target_vmid} disk {key} goes to "
+                            f"{source_storage}: a thin snapshot stays in its source's pool"
+                        )
+                    source_location = scratch
+                    disk_location = scratch
+                else:
+                    source_location = location(source_storage)
+                    disk_location = target_location or source_location
+                    if target_location is None:
+                        print(
+                            f"warning: target VM {target.target_vmid} disk {key} goes to "
+                            f"{source_storage}: {target_storage} cannot hold overlay files"
+                        )
+
                 filename = f"vm-{target.target_vmid}-disk-{index}.qcow2"
-                dest_path = target_location.image_dir(target.target_vmid) / filename
+                dest_path = disk_location.image_dir(target.target_vmid) / filename
                 _create_overlay(source_path, fmt, dest_path)
                 created_paths.append(dest_path)
 
                 # The source overlay is created now so that the pause only has
                 # to open it (blockdev-snapshot-sync mode=existing).
-                source_location = location(source_storage)
                 overlay_name = (
                     f"vm-{target.source_vmid}-disk-{index}.hotclone-{stamp}-{token}.qcow2"
                 )
@@ -195,12 +285,14 @@ def _prepare(plan: ClonePlan, prepared: list[PreparedClone]) -> None:
                         format=fmt,
                         storage=source_storage,
                         index=index,
-                        target_volume=target_location.volume_id(target.target_vmid, filename),
+                        target_volume=disk_location.volume_id(target.target_vmid, filename),
+                        target_overlay=dest_path,
                         source_overlay=overlay_path,
                         source_overlay_volume=source_location.volume_id(
                             target.source_vmid, overlay_name
                         ),
                         overlay_node=f"hc-{token}-{index}",
+                        native=native,
                     )
                 )
 
@@ -329,7 +421,7 @@ def _rewrite_source_configs(prepared: list[PreparedClone]) -> None:
         replacements = prep.source_replacements
         if not replacements or prep.config_rewritten:
             continue
-        pveconfig.rewrite_source_disk(prep.target.source_vmid, replacements)
+        pveconfig.rewrite_disk_volumes(prep.target.source_vmid, replacements)
         prep.config_rewritten = True
 
 

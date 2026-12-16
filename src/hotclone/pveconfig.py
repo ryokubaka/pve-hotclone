@@ -200,22 +200,24 @@ def build_target_config(
     return out
 
 
-def rewrite_source_disk(source_vmid: int, replacements: dict[str, str]) -> None:
-    """Point the source config at the new overlays created at the clone pause.
+def rewrite_disk_volumes(vmid: int, replacements: dict[str, str]) -> None:
+    """Point disk entries at new volumes, keeping their options.
 
-    This is a line edit rather than a full rewrite: comments, ``[PENDING]``
-    entries and any keys hotclone does not understand are preserved.
+    Used for the source after the freeze, and for both VMs after
+    normalization. This is a line edit rather than a full rewrite: comments,
+    ``[PENDING]`` entries and any keys hotclone does not understand are
+    preserved.
     """
-    with locks.pve_config_lock(source_vmid):
-        _rewrite_source_disk_locked(source_vmid, replacements)
+    with locks.pve_config_lock(vmid):
+        _rewrite_disk_volumes_locked(vmid, replacements)
 
 
-def _rewrite_source_disk_locked(source_vmid: int, replacements: dict[str, str]) -> None:
-    path = config_path(source_vmid)
+def _rewrite_disk_volumes_locked(vmid: int, replacements: dict[str, str]) -> None:
+    path = config_path(vmid)
     try:
         text = path.read_text(encoding="utf-8")
     except OSError as exc:
-        raise HostError(f"cannot read VM {source_vmid} config {path}: {exc}") from exc
+        raise HostError(f"cannot read VM {vmid} config {path}: {exc}") from exc
 
     lines = text.splitlines(keepends=True)
     in_pending = False
@@ -240,7 +242,7 @@ def _rewrite_source_disk_locked(source_vmid: int, replacements: dict[str, str]) 
     missing = set(replacements) - changed
     if missing:
         raise ValidationError(
-            f"source VM {source_vmid} has no disk(s) {', '.join(sorted(missing))}"
+            f"VM {vmid} has no disk(s) {', '.join(sorted(missing))}"
         )
 
     _write_text(path, "".join(lines))

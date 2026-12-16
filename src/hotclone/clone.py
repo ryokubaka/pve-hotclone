@@ -6,7 +6,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from hotclone import locks, proxmox, storage
+from hotclone import locks, normalize, proxmox, storage
 from hotclone.errors import CleanupError, CloneError, HostError, ValidationError
 from hotclone.plan import ClonePlan, NetOverride
 
@@ -33,6 +33,7 @@ class CloneResult:
     elapsed_ms: int
     error: str | None = None
     timings: dict[str, Any] | None = None
+    warnings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -43,6 +44,7 @@ class CloneResult:
             "elapsed_ms": self.elapsed_ms,
             "error": self.error,
             "timings": self.timings,
+            "warnings": self.warnings,
         }
 
 
@@ -89,6 +91,11 @@ def check_host() -> HostCheck:
             warnings.append(
                 f"storage {row['name']} ({row['type']}) cannot be used for a live clone: {row['reason']}"
             )
+
+    for target_vmid in normalize.pending_targets():
+        warnings.append(
+            f"VM {target_vmid} is still on temporary overlays; run 'hotclone normalize --vmid {target_vmid}'"
+        )
 
     return HostCheck(
         ok=pve_major == 9 and qemu_major == 11,
@@ -313,6 +320,35 @@ def cleanup(
         "cleanup", targets=vmids, owner=opts.owner, task=opts.task, timeout=opts.timeout
     ):
         return _cleanup_locked(vmids, force)
+
+
+def normalize_pending(
+    vmids: list[int] | None = None, lock: LockOptions | None = None
+) -> list[dict[str, Any]]:
+    """Finish normalizations a clone left unfinished (all of them when ``vmids`` is None)."""
+    opts = lock or LockOptions()
+    rows: list[dict[str, Any]] = []
+    for target_vmid in normalize.pending_targets() if vmids is None else vmids:
+        state = normalize.load(target_vmid)
+        with locks.job_lock(
+            "normalize",
+            sources=[state.source_vmid],
+            targets=[target_vmid],
+            owner=opts.owner,
+            task=opts.task,
+            timeout=opts.timeout,
+        ):
+            row: dict[str, Any] = {"vmid": target_vmid, "source_vmid": state.source_vmid}
+            if not normalize.state_path(target_vmid).exists():
+                rows.append({**row, "status": "done"})
+                continue
+            try:
+                normalize.run(normalize.load(target_vmid))
+            except normalize.NormalizeError as exc:
+                rows.append({**row, "status": "failed", "error": str(exc)})
+                continue
+            rows.append({**row, "status": "done"})
+    return rows
 
 
 def _cleanup_locked(vmids: list[int], force: bool) -> list[dict[str, Any]]:

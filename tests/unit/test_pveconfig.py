@@ -61,7 +61,7 @@ class TargetConfigTests(unittest.TestCase):
         self.assertNotEqual(config["vmgenid"], "22222222-2222-2222-2222-222222222222")
 
     def test_source_rewrite_keeps_comments_and_pending(self):
-        pveconfig.rewrite_source_disk(
+        pveconfig.rewrite_disk_volumes(
             111, {"virtio0": "local:111/vm-111-disk-0.hotclone-1.qcow2"}
         )
         text = (self.config_dir / "111.conf").read_text(encoding="utf-8")

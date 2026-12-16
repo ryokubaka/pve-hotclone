@@ -83,6 +83,7 @@ hotclone clone --plan plan.json --mode baseline
 hotclone clone --plan plan.json --mode instant
 hotclone cleanup --vmid 201,202,203
 hotclone queue
+hotclone normalize
 ```
 
 Concurrent clones and cleanups that share a source or target VMID wait for

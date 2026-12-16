@@ -262,4 +262,43 @@ __PACKAGE__->register_method({
     },
 });
 
+__PACKAGE__->register_method({
+    name => 'normalize',
+    path => 'normalize/{vmid}',
+    method => 'POST',
+    permissions => { user => 'all' },
+    description => 'Move a clone left on temporary overlays onto its LVM volumes.',
+    parameters => {
+        additionalProperties => 0,
+        properties => {
+            node => get_standard_option('pve-node'),
+            vmid => get_standard_option('pve-vmid'),
+        },
+    },
+    returns => { type => 'string' },
+    code => sub {
+        my ($param) = @_;
+
+        my $rpcenv = PVE::RPCEnvironment::get();
+        my $authuser = $rpcenv->get_user();
+
+        my $worker = sub {
+            my $upid = shift;
+
+            run_command(
+                [
+                    $HOTCLONE_BIN, 'normalize', '--vmid', $param->{vmid}, '--json',
+                    '--owner', $authuser, '--task', $upid,
+                ],
+                outfunc => sub { print shift() . "\n"; },
+                errfunc => sub { print STDERR shift() . "\n"; },
+            );
+
+            return;
+        };
+
+        return $rpcenv->fork_worker('hotclonenormalize', $param->{vmid}, $authuser, $worker);
+    },
+});
+
 1;

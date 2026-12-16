@@ -9,7 +9,8 @@ from hotclone.plan import ClonePlan, CloneTarget
 CONFIGS = [
     {"storage": "local", "type": "dir", "path": "/var/lib/vz", "content": "iso,images,vztmpl"},
     {"storage": "backup", "type": "dir", "path": "/mnt/backup", "content": "backup"},
-    {"storage": "local-lvm", "type": "lvmthin", "content": "images,rootdir"},
+    {"storage": "local-lvm", "type": "lvmthin", "vgname": "pve", "thinpool": "data", "content": "images,rootdir"},
+    {"storage": "tank", "type": "zfspool", "pool": "tank", "content": "images"},
     {"storage": "nopath", "type": "dir", "content": "images"},
     {"storage": "ludus", "type": "cifs", "path": "/mnt/pve/ludus", "server": "nas", "share": "vms", "content": "images,iso"},
     {"storage": "share", "type": "cifs", "server": "nas", "share": "x", "content": "images"},
@@ -20,6 +21,7 @@ STATUSES = [
     {"name": "local", "status": "active"},
     {"name": "backup", "status": "active"},
     {"name": "local-lvm", "status": "active"},
+    {"name": "tank", "status": "active"},
     {"name": "nopath", "status": "inactive"},
     {"name": "ludus", "status": "active"},
     {"name": "share", "status": "active"},
@@ -39,15 +41,17 @@ class StorageBackendTests(unittest.TestCase):
         self.assertIsInstance(storage.backend_for("dir"), storage.DirBackend)
         self.assertIsInstance(storage.backend_for("cifs"), storage.NetworkFileBackend)
         self.assertIsInstance(storage.backend_for("nfs"), storage.NetworkFileBackend)
-        self.assertIsNone(storage.backend_for("lvmthin"))
-        self.assertEqual(storage.supported_types(), ["cifs", "dir", "nfs"])
+        self.assertIsInstance(storage.backend_for("lvmthin"), storage.LvmThinBackend)
+        self.assertIsNone(storage.backend_for("zfspool"))
+        self.assertEqual(storage.supported_types(), ["cifs", "dir", "lvmthin", "nfs"])
 
     def test_reasons(self):
         rows = {info.name: info for info in storage.all_storage()}
         self.assertTrue(rows["local"].supported)
         self.assertIsNone(rows["local"].reason)
         self.assertEqual(rows["backup"].reason, "content does not include VM disk images")
-        self.assertIn("type lvmthin is not supported", rows["local-lvm"].reason)
+        self.assertTrue(rows["local-lvm"].supported)
+        self.assertIn("type zfspool is not supported", rows["tank"].reason)
         self.assertEqual(rows["nopath"].reason, "has no path")
         self.assertIn("reason", rows["local"].to_dict())
 
@@ -77,7 +81,9 @@ class StorageBackendTests(unittest.TestCase):
             storage.validate_plan_storage(plan, require_instant=True, source_storages={"ludus", "local"})
 
     def test_overlay_location_rejects_unsupported(self):
-        with self.assertRaisesRegex(HostError, "type lvmthin is not supported"):
+        with self.assertRaisesRegex(HostError, "type zfspool is not supported"):
+            storage.overlay_location("tank")
+        with self.assertRaisesRegex(HostError, "lvmthin.*cannot hold qcow2 overlay files"):
             storage.overlay_location("local-lvm")
         with self.assertRaisesRegex(HostError, "does not exist"):
             storage.overlay_location("missing")
@@ -92,9 +98,9 @@ class StorageBackendTests(unittest.TestCase):
     def test_validate_checks_source_storages(self):
         with mock.patch.object(storage, "instant_available", return_value=True):
             storage.validate_plan_storage(self.plan(), require_instant=True, source_storages={"local"})
-            with self.assertRaisesRegex(HostError, r"local-lvm.*lvmthin.*not supported"):
+            with self.assertRaisesRegex(HostError, r"tank.*zfspool.*not supported"):
                 storage.validate_plan_storage(
-                    self.plan(), require_instant=True, source_storages={"local-lvm"}
+                    self.plan(), require_instant=True, source_storages={"tank"}
                 )
 
     def test_validate_inactive_storage(self):
@@ -106,3 +112,65 @@ class StorageBackendTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LvmThinBackendTests(unittest.TestCase):
+    def setUp(self):
+        for name, value in (("storage_config", CONFIGS), ("storage_status", STATUSES)):
+            patcher = mock.patch.object(storage.proxmox, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.backend = storage.LvmThinBackend()
+        self.cfg = CONFIGS[2]
+
+    def pool(self, data, meta):
+        return storage.lvm.LogicalVolume("pve", "data", "twi-aotz--", 0, "", data, meta)
+
+    def test_lv_names_and_native_disk(self):
+        self.assertEqual(self.backend.lv_name("local-lvm:vm-111-disk-0"), "vm-111-disk-0")
+        self.assertEqual(self.backend.lv_name("local-lvm:base-100-disk-0/vm-111-disk-0"), "vm-111-disk-0")
+        disk = self.backend.native_disk(self.cfg, "local-lvm", 201, 2)
+        self.assertEqual((disk.volume, disk.path), ("local-lvm:vm-201-disk-2", "/dev/pve/vm-201-disk-2"))
+
+    def test_provision_takes_thin_snapshot_of_origin(self):
+        disk = self.backend.native_disk(self.cfg, "local-lvm", 201, 0)
+        with mock.patch.object(storage.lvm, "thin_snapshot") as snap:
+            self.backend.provision(disk, "local-lvm:vm-111-disk-0")
+        snap.assert_called_once_with("pve", "vm-111-disk-0", "vm-201-disk-0")
+
+    def test_capacity_guard(self):
+        with mock.patch.object(storage.lvm, "lv_info", return_value=self.pool(42.0, 10.0)):
+            self.assertIsNone(self.backend.capacity_problem(self.cfg))
+        with mock.patch.object(storage.lvm, "lv_info", return_value=self.pool(95.5, 10.0)):
+            self.assertIn("data is 95.5% full", self.backend.capacity_problem(self.cfg))
+        with mock.patch.object(storage.lvm, "lv_info", return_value=self.pool(10.0, 91.0)):
+            self.assertIn("metadata is 91.0% full", self.backend.capacity_problem(self.cfg))
+        with mock.patch.object(storage.lvm, "lv_info", return_value=None):
+            self.assertIn("not found", self.backend.capacity_problem(self.cfg))
+
+    def test_scratch_location_order(self):
+        self.assertEqual(storage.scratch_location(None, "local-lvm").storage, "local")
+        self.assertEqual(storage.scratch_location(None, "ludus").storage, "ludus")
+        self.assertEqual(storage.scratch_location("ludus", "local-lvm").storage, "ludus")
+        with self.assertRaisesRegex(HostError, "cannot hold qcow2 overlay files"):
+            storage.scratch_location("local-lvm", "local-lvm")
+
+    def test_validate_lvm_source_needs_scratch_and_capacity(self):
+        plan = ClonePlan(
+            node="ludus",
+            storage="local-lvm",
+            targets=[CloneTarget(source_vmid=111, target_vmid=201, name="t1")],
+        )
+        with mock.patch.object(storage, "instant_available", return_value=True), mock.patch.object(
+            storage.lvm, "lv_info", return_value=self.pool(10.0, 10.0)
+        ):
+            storage.validate_plan_storage(plan, require_instant=True, source_storages={"local-lvm"})
+            plan.scratch_storage = "backup"
+            with self.assertRaisesRegex(HostError, "content does not include VM disk images"):
+                storage.validate_plan_storage(plan, require_instant=True, source_storages={"local-lvm"})
+        plan.scratch_storage = None
+        with mock.patch.object(storage, "instant_available", return_value=True), mock.patch.object(
+            storage.lvm, "lv_info", return_value=self.pool(99.0, 10.0)
+        ):
+            with self.assertRaisesRegex(HostError, "local-lvm.*99.0% full"):
+                storage.validate_plan_storage(plan, require_instant=True, source_storages={"local-lvm"})
