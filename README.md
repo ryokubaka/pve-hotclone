@@ -9,10 +9,11 @@ VMIDs on one Proxmox node.
 
 ## Status
 
-`v0.1.0` is implemented and validated on a GOAD-Mini source.
+`v0.2.0` adds a queue for concurrent deploys and live clones on CIFS, NFS,
+LVM-thin, and thick LVM storage. `v0.1.0` was validated on a GOAD-Mini source.
 
 - Target: Proxmox VE 9.x, QEMU 11.x.
-- Storage: directory storage with qcow2.
+- Storage: `dir`, `cifs`, `nfs`, `lvmthin`, and `lvm`, with qcow2 or raw disks.
 - Scope: same-node clone of a set of running VMs.
 - No QEMU patch: the clone uses QEMU live migration with
   `pause-before-switchover` plus external qcow2 snapshots.
@@ -56,10 +57,11 @@ grows with source RAM.
 
 - Proxmox VE 9.x with QEMU 11.x.
 - Root on the Proxmox node (the CLI uses `qm`, `pvesh`, and `qemu-img`).
-- A storage backend that supports snapshots. `v0.1.0` targets directory storage
-  with qcow2.
+- Source disks on `dir`, `cifs`, `nfs`, `lvmthin`, or `lvm` storage. Disks on
+  LVM need a file storage for temporary overlays (`local` by default); see
+  [architecture](docs/architecture.md#lvm-thin).
 - The source VMs are running on the same node as the clones.
-- `v0.1.0` clones qcow2 VM disks. EFI and TPM state disks are not yet cloned.
+- qcow2 or raw VM disks. EFI and TPM state disks must be qcow2.
 
 ## Install
 
@@ -82,7 +84,13 @@ hotclone plan --source 111,112,113 --target 201,202,203 --out plan.json
 hotclone clone --plan plan.json --mode baseline
 hotclone clone --plan plan.json --mode instant
 hotclone cleanup --vmid 201,202,203
+hotclone queue
+hotclone normalize
 ```
+
+Concurrent clones and cleanups that share a source or target VMID wait for
+each other in arrival order; none is rejected for contention. `hotclone queue`
+shows who is running and who is waiting. See [docs/api.md](docs/api.md).
 
 `hotclone plan` reads the source VM configs and writes a clone plan. The plan
 is JSON and can be edited before cloning: target VMIDs, names, descriptions,

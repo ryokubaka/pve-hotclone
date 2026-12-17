@@ -117,3 +117,25 @@ running.
 
 Five to ten simultaneous clones from one source. Measure pause serialization
 and decide whether per-source queuing is required.
+
+- Two users deploy from the same source at once: the second task logs that it
+  is waiting, then completes. `hotclone queue` shows both while they overlap.
+- Deploys from different sources run at the same time.
+- Two deploys to the same target VMID: the second fails with "target VMID
+  already exists" after the first finishes.
+
+## Phase 9: storage backends
+
+Repeat Phase 1 and the GOAD-Mini clone with sources on each storage:
+
+- `cifs` (and `nfs` if available): overlays under `/mnt/pve/<storage>`; check
+  for lock errors and add `options nobrl` if needed.
+- `lvmthin`: after the clone, `qm config` of source and target shows only
+  `local-lvm:` volumes, `lvs` shows the target's thin LV, and no scratch
+  overlays remain. Kill a normalization part-way and finish it with
+  `hotclone normalize`.
+- `lvm` (thick): the task log reports mirror progress; measure the copy time
+  per GiB and the source's write latency during the copy. A clone that would
+  not fit in the volume group is refused.
+- Mixed: a VM with disks on two storage types.
+- Proxmox operations on normalized VMs: snapshot, rollback, migrate, destroy.

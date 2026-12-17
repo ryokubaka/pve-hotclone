@@ -102,6 +102,46 @@ __PACKAGE__->register_method({
 });
 
 __PACKAGE__->register_method({
+    name => 'queue',
+    path => 'queue',
+    method => 'GET',
+    permissions => { user => 'all' },
+    description => 'List running and waiting HotClone jobs on this node.',
+    parameters => {
+        additionalProperties => 0,
+        properties => {
+            node => get_standard_option('pve-node'),
+        },
+    },
+    returns => {
+        type => 'array',
+        items => {
+            type => 'object',
+            properties => {
+                id => { type => 'string' },
+                seq => { type => 'integer' },
+                kind => { type => 'string' },
+                owner => { type => 'string' },
+                task => { type => 'string', optional => 1 },
+                sources => { type => 'array', items => { type => 'integer' } },
+                targets => { type => 'array', items => { type => 'integer' } },
+                state => { type => 'string', enum => ['waiting', 'running'] },
+                pid => { type => 'integer' },
+                pid_start => { type => 'string' },
+                created_at => { type => 'number' },
+                started_at => { type => 'number', optional => 1 },
+                waiting_on => { type => 'array', items => { type => 'string' } },
+            },
+        },
+    },
+    code => sub {
+        my ($param) = @_;
+        my ($result) = _run_json([$HOTCLONE_BIN, 'queue', '--json']);
+        return $result;
+    },
+});
+
+__PACKAGE__->register_method({
     name => 'clone',
     path => 'clone',
     method => 'POST',
@@ -147,7 +187,12 @@ __PACKAGE__->register_method({
             my $tmp = "/tmp/hotclone-plan-$upid.json";
             PVE::Tools::file_set_contents($tmp, encode_json($plan));
 
-            my $cmd = [$HOTCLONE_BIN, 'clone', '--plan', $tmp, '--json'];
+            # A job that shares a VMID with a running or earlier job waits in
+            # this task; the task log shows what it is waiting for.
+            my $cmd = [
+                $HOTCLONE_BIN, 'clone', '--plan', $tmp, '--json',
+                '--owner', $authuser, '--task', $upid,
+            ];
             push @$cmd, '--mode', $param->{mode} if $param->{mode};
             push @$cmd, '--dry-run' if $param->{dry_run};
 
@@ -198,7 +243,10 @@ __PACKAGE__->register_method({
         my $worker = sub {
             my $upid = shift;
 
-            my $cmd = [$HOTCLONE_BIN, 'cleanup', '--vmid', $param->{vmid}, '--json'];
+            my $cmd = [
+                $HOTCLONE_BIN, 'cleanup', '--vmid', $param->{vmid}, '--json',
+                '--owner', $authuser, '--task', $upid,
+            ];
             push @$cmd, '--force' if $param->{force};
 
             run_command(
@@ -211,6 +259,45 @@ __PACKAGE__->register_method({
         };
 
         return $rpcenv->fork_worker('hotclonecleanup', $param->{vmid}, $authuser, $worker);
+    },
+});
+
+__PACKAGE__->register_method({
+    name => 'normalize',
+    path => 'normalize/{vmid}',
+    method => 'POST',
+    permissions => { user => 'all' },
+    description => 'Move a clone left on temporary overlays onto its LVM volumes.',
+    parameters => {
+        additionalProperties => 0,
+        properties => {
+            node => get_standard_option('pve-node'),
+            vmid => get_standard_option('pve-vmid'),
+        },
+    },
+    returns => { type => 'string' },
+    code => sub {
+        my ($param) = @_;
+
+        my $rpcenv = PVE::RPCEnvironment::get();
+        my $authuser = $rpcenv->get_user();
+
+        my $worker = sub {
+            my $upid = shift;
+
+            run_command(
+                [
+                    $HOTCLONE_BIN, 'normalize', '--vmid', $param->{vmid}, '--json',
+                    '--owner', $authuser, '--task', $upid,
+                ],
+                outfunc => sub { print shift() . "\n"; },
+                errfunc => sub { print STDERR shift() . "\n"; },
+            );
+
+            return;
+        };
+
+        return $rpcenv->fork_worker('hotclonenormalize', $param->{vmid}, $authuser, $worker);
     },
 });
 

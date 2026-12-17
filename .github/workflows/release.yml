@@ -66,22 +66,33 @@ jobs:
           parsed="$(HC_RELEASE_NOTES="$notes" bash scripts/changelog-release.sh)"
           tag="$(printf '%s\n' "$parsed" | sed -n 's/^tag=//p')"
           title="$(printf '%s\n' "$parsed" | sed -n 's/^title=//p')"
+          dated="$(printf '%s\n' "$parsed" | sed -n 's/^dated=//p')"
           if [[ "$REF_TYPE" == "tag" && "$REF_NAME" != "$tag" ]]; then
             echo "Pushed tag $REF_NAME does not match newest CHANGELOG release $tag" >&2
             exit 1
           fi
+          if [[ "$dated" != "true" ]]; then
+            if [[ "$REF_TYPE" == "tag" ]]; then
+              echo "CHANGELOG release $tag has no date; date it before tagging" >&2
+              exit 1
+            fi
+            echo "::notice::$tag is still in progress (no date in CHANGELOG.md); not releasing"
+          fi
           {
+            echo "dated=$dated"
             echo "tag=$tag"
             echo "title=$title"
             echo "notes=$notes"
           } >> "$GITHUB_OUTPUT"
 
       - name: Build release artifacts and checksums
+        if: steps.changelog.outputs.dated == 'true'
         run: |
           python3 -m pip install --upgrade build
           bash scripts/ci/release-artifacts.sh
 
       - name: Create tag and GitHub release
+        if: steps.changelog.outputs.dated == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ steps.changelog.outputs.tag }}

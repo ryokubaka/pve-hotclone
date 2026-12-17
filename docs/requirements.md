@@ -74,22 +74,28 @@ default; `--keep-macs` copies the source MACs.
 - On failure, resume every paused source and destroy every partial target.
 - Rewrite the source config for any disk already frozen, even on failure.
 - Never run a shell string. Use argument lists.
+- Serialize concurrent clones and cleanups that share a source or target VMID.
+  A second request waits, with a visible waiting status, and is never rejected
+  for contention.
 
 ### Compatibility
 
 - Proxmox VE 9.x.
 - QEMU 11.x.
-- Directory storage with qcow2 for v0.1.0.
+- `dir`, `cifs`, `nfs`, `lvmthin`, and `lvm` storage with qcow2 or raw disks
+  (v0.2.0; v0.1.0 supported directory storage with qcow2 only).
 - `hotclone check` reports the exact versions and supported backends.
 - No QEMU patch. `install.sh` installs the incoming-migration helper; `repair.sh`
   re-registers the API module after a Proxmox upgrade.
 
 ### Interfaces
 
-- CLI: `check`, `plan`, `clone`, `cleanup`, `version`.
+- CLI: `check`, `plan`, `clone`, `cleanup`, `queue`, `normalize`, `version`.
 - Proxmox API: `POST /nodes/{node}/hotclone/clone`,
   `POST /nodes/{node}/hotclone/check`,
-  `DELETE /nodes/{node}/hotclone/cleanup/{vmid}`.
+  `DELETE /nodes/{node}/hotclone/cleanup/{vmid}`,
+  `GET /nodes/{node}/hotclone/queue`,
+  `POST /nodes/{node}/hotclone/normalize/{vmid}`.
 - Proxmox task integration: the API returns a task UPID and the task log
   contains per-target timings.
 - Stable JSON output and exit codes.

@@ -15,10 +15,13 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
+from hotclone import locks
 from hotclone.errors import HostError, ValidationError
 from hotclone.plan import CloneTarget
 
 CONFIG_DIR = Path("/etc/pve/qemu-server")
+PVE_CONFIG_GID = 33  # www-data
+PVE_CONFIG_MODE = 0o640
 DISK_KEY_RE = re.compile(r"^(?:virtio|scsi|sata|ide)\d+$")
 SPECIAL_DISK_KEYS = {"efidisk0", "tpmstate0"}
 NIC_KEY_RE = re.compile(r"^net\d+$")
@@ -118,7 +121,8 @@ def write_config(vmid: int, config: dict[str, str]) -> None:
         if key == "description":
             continue
         lines.append(f"{key}: {value}")
-    _write_text(path, "\n".join(lines) + "\n")
+    with locks.pve_config_lock(vmid):
+        _write_text(path, "\n".join(lines) + "\n")
 
 
 def disk_keys(config: dict[str, str]) -> list[str]:
@@ -198,17 +202,24 @@ def build_target_config(
     return out
 
 
-def rewrite_source_disk(source_vmid: int, replacements: dict[str, str]) -> None:
-    """Point the source config at the new overlays created at the clone pause.
+def rewrite_disk_volumes(vmid: int, replacements: dict[str, str]) -> None:
+    """Point disk entries at new volumes, keeping their options.
 
-    This is a line edit rather than a full rewrite: comments, ``[PENDING]``
-    entries and any keys hotclone does not understand are preserved.
+    Used for the source after the freeze, and for both VMs after
+    normalization. This is a line edit rather than a full rewrite: comments,
+    ``[PENDING]`` entries and any keys hotclone does not understand are
+    preserved.
     """
-    path = config_path(source_vmid)
+    with locks.pve_config_lock(vmid):
+        _rewrite_disk_volumes_locked(vmid, replacements)
+
+
+def _rewrite_disk_volumes_locked(vmid: int, replacements: dict[str, str]) -> None:
+    path = config_path(vmid)
     try:
         text = path.read_text(encoding="utf-8")
     except OSError as exc:
-        raise HostError(f"cannot read VM {source_vmid} config {path}: {exc}") from exc
+        raise HostError(f"cannot read VM {vmid} config {path}: {exc}") from exc
 
     lines = text.splitlines(keepends=True)
     in_pending = False
@@ -233,23 +244,36 @@ def rewrite_source_disk(source_vmid: int, replacements: dict[str, str]) -> None:
     missing = set(replacements) - changed
     if missing:
         raise ValidationError(
-            f"source VM {source_vmid} has no disk(s) {', '.join(sorted(missing))}"
+            f"VM {vmid} has no disk(s) {', '.join(sorted(missing))}"
         )
 
     _write_text(path, "".join(lines))
 
 
 def _write_text(path: Path, text: str) -> None:
+    """Replace ``path`` atomically with ``text``.
+
+    The temporary file is created owner-only and never through a symlink, and
+    gets its final owner and mode before any content is written. A new config
+    gets Proxmox's ``root:www-data`` ``0640``: pveproxy and pvedaemon run as
+    www-data and must read it. An existing config keeps its owner and mode.
+    """
     tmp = path.with_name(f".{path.name}.hotclone.tmp")
     try:
-        tmp.write_text(text, encoding="utf-8")
-        if path.exists():
+        try:
             st = path.stat()
-            os.chown(tmp, st.st_uid, st.st_gid)
-            os.chmod(tmp, st.st_mode & 0o777)
-        else:
-            os.chown(tmp, 0, 33)  # root:www-data
-            os.chmod(tmp, 0o640)
+            uid, gid, mode = st.st_uid, st.st_gid, st.st_mode & 0o777
+        except FileNotFoundError:
+            uid, gid, mode = 0, PVE_CONFIG_GID, PVE_CONFIG_MODE
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            os.fchown(handle.fileno(), uid, gid)
+            os.fchmod(handle.fileno(), mode)
+            handle.write(text)
         os.replace(tmp, path)
     except OSError as exc:
         try:

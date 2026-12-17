@@ -40,6 +40,15 @@ class PlanValidationTests(unittest.TestCase):
         self.assertEqual(plan.targets[0].net[0].bridge, "vmbr1002")
         self.assertEqual(plan_mod.ClonePlan.from_dict(plan.to_dict()).to_dict(), plan.to_dict())
 
+    def test_scratch_storage(self):
+        self.assertNotIn("scratch_storage", plan_mod.ClonePlan.from_dict(valid_plan_dict()).to_dict())
+        data = dict(valid_plan_dict(), scratch_storage="ludus")
+        plan = plan_mod.ClonePlan.from_dict(data)
+        self.assertEqual(plan.scratch_storage, "ludus")
+        self.assertEqual(plan.to_dict()["scratch_storage"], "ludus")
+        with self.assertRaises(ValidationError):
+            plan_mod.ClonePlan.from_dict(dict(valid_plan_dict(), scratch_storage="../etc"))
+
     def test_duplicate_target_vmid(self):
         data = valid_plan_dict()
         data["targets"].append(dict(data["targets"][0]))

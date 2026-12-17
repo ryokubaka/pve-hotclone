@@ -138,6 +138,7 @@ class ClonePlan:
     version: int = 1
     atomic: bool = True
     mode: str = "instant"
+    scratch_storage: str | None = None
 
     def validate(self) -> None:
         if self.version != 1:
@@ -146,6 +147,8 @@ class ClonePlan:
             raise ValidationError(f"invalid node {self.node!r}")
         if not STORAGE_RE.match(self.storage):
             raise ValidationError(f"invalid storage {self.storage!r}")
+        if self.scratch_storage is not None and not STORAGE_RE.match(self.scratch_storage):
+            raise ValidationError(f"invalid scratch_storage {self.scratch_storage!r}")
         if self.mode not in ALLOWED_MODES:
             raise ValidationError(f"mode must be one of {sorted(ALLOWED_MODES)}")
         if not self.atomic:
@@ -172,13 +175,15 @@ class ClonePlan:
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["version"] = self.version
+        if self.scratch_storage is None:
+            data.pop("scratch_storage")
         return data
 
     @classmethod
     def from_dict(cls, data: Any) -> "ClonePlan":
         if not isinstance(data, dict):
             raise ValidationError("plan must be an object")
-        allowed = {"version", "node", "atomic", "mode", "storage", "targets"}
+        allowed = {"version", "node", "atomic", "mode", "storage", "scratch_storage", "targets"}
         unknown = set(data) - allowed
         if unknown:
             raise ValidationError(f"unknown plan keys {sorted(unknown)}")
@@ -192,6 +197,7 @@ class ClonePlan:
             version=int(data.get("version", 1)),
             atomic=bool(data.get("atomic", True)),
             mode=str(data.get("mode", "instant")),
+            scratch_storage=_optional_str(data.get("scratch_storage")),
         )
         plan.validate()
         return plan
@@ -224,6 +230,7 @@ def build_plan(
     description: str | None = None,
     pool: str | None = None,
     keep_macs: bool = False,
+    scratch_storage: str | None = None,
 ) -> ClonePlan:
     """Build a plan from source VM configs.
 
@@ -278,9 +285,22 @@ def build_plan(
             )
         )
 
-    plan = ClonePlan(node=node, storage=storage, targets=targets, mode=mode)
+    plan = ClonePlan(
+        node=node,
+        storage=storage,
+        targets=targets,
+        mode=mode,
+        scratch_storage=scratch_storage,
+    )
     plan.validate()
     return plan
+
+
+def _optional_str(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
 
 
 def _unique_mac(used: set[str]) -> str:
