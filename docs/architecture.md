@@ -87,12 +87,18 @@ freeze still rewrites the source config for the disks already moved.
 
 | Storage type | Backend | Overlays |
 |---|---|---|
-| `dir` | `DirBackend` | `<path>/images/<vmid>/` |
-| `cifs`, `nfs` | `NetworkFileBackend` | `<path or /mnt/pve/<storage>>/images/<vmid>/` |
+| `dir` | `DirBackend` | `<path>/<images dir>/<vmid>/` |
+| `cifs`, `nfs` | `NetworkFileBackend` | `<path or /mnt/pve/<storage>>/<images dir>/<vmid>/` |
 | `lvmthin` | `LvmThinBackend` | scratch file storage, then normalized onto thin LVs |
 | `lvm` | `LvmBackend` | scratch file storage, then copied onto new thick LVs |
 
 A storage must include VM disk images in its content.
+
+The images directory is `images` unless the storage sets `content-dirs`
+(for example `images=vms`), as in Proxmox. Before creating an overlay, the
+clone checks that `pvesm path` resolves the overlay's volume ID to the same
+file and stops if it does not. An absolute `content-dirs` images value, or one
+with `..` or a backslash, makes the storage unusable for live clones.
 
 On CIFS and NFS, QEMU's image locks become SMB or NFS byte-range locks. The
 source and every target open the frozen image read-only with shared locks,

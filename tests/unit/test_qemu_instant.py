@@ -96,7 +96,8 @@ class InstantCloneCase(unittest.TestCase):
             for prep in prepared:
                 prep.target_started = True
 
-        paths = {
+        self.configs = configs
+        self.paths = {
             "local:111/vm-111-disk-0.qcow2": self.src0,
             "local:111/vm-111-disk-1.raw": self.src1,
         }
@@ -104,7 +105,7 @@ class InstantCloneCase(unittest.TestCase):
         patches = [
             mock.patch.object(qemu_instant, "QMPClient", FakeQMP),
             mock.patch.object(qemu_instant.proxmox, "run", side_effect=run),
-            mock.patch.object(qemu_instant.proxmox, "volume_path", side_effect=paths.__getitem__),
+            mock.patch.object(qemu_instant.proxmox, "volume_path", side_effect=self.pvesm_path),
             mock.patch.object(qemu_instant.proxmox, "disk_format", side_effect=formats.__getitem__),
             mock.patch.object(qemu_instant.proxmox, "guest_set_time", return_value=(True, "")),
             mock.patch.object(qemu_instant.proxmox, "vm_exists", return_value=True),
@@ -135,6 +136,15 @@ class InstantCloneCase(unittest.TestCase):
         for patcher in patches:
             patcher.start()
             self.addCleanup(patcher.stop)
+
+    def pvesm_path(self, volume):
+        """``pvesm path``: known disks, else a file volume under its content dir."""
+        if volume in self.paths:
+            return self.paths[volume]
+        name, _, rest = volume.partition(":")
+        cfg = self.configs[name]
+        subdir = dict(cfg.get("content-dirs") or {}).get("images", "images")
+        return str(Path(cfg["path"]) / subdir / rest)
 
     def plan(self):
         return ClonePlan(
@@ -217,12 +227,11 @@ class LvmThinCloneTests(InstantCloneCase):
             {"node-name": "f-virtio0", "drv": "raw", "file": self.LV},
             {"node-name": "f-scsi1", "drv": "raw", "file": self.src1},
         ]
-        paths = {"local-lvm:vm-111-disk-0": self.LV, "local:111/vm-111-disk-1.raw": self.src1}
+        self.paths.update({"local-lvm:vm-111-disk-0": self.LV, "local:111/vm-111-disk-1.raw": self.src1})
         formats = {self.LV: "raw", self.src1: "raw"}
         self.states = []
         for patcher in (
             mock.patch.object(qemu_instant.pveconfig, "read_config", return_value=config),
-            mock.patch.object(qemu_instant.proxmox, "volume_path", side_effect=paths.__getitem__),
             mock.patch.object(qemu_instant.proxmox, "disk_format", side_effect=formats.__getitem__),
             mock.patch.object(qemu_instant.normalize, "run", side_effect=self.states.append),
         ):
@@ -268,6 +277,41 @@ class LvmThinCloneTests(InstantCloneCase):
         self.assertEqual(self.written[201]["disks"]["virtio0"], "ludus:201/vm-201-disk-0.qcow2")
         self.assertTrue(self.rewrites[0]["virtio0"].startswith("ludus:111/"))
 
+    def test_scratch_storage_honors_content_dirs(self):
+        self.configs["ludus"]["content-dirs"] = {"images": "vms", "iso": "iso"}
+        plan = self.plan()
+        plan.scratch_storage = "ludus"
+        qemu_instant.clone_set(plan)
+        ludus = self.root / "ludus"
+        self.assertTrue((ludus / "vms/201/vm-201-disk-0.qcow2").exists())
+        self.assertTrue(any((ludus / "vms/111").glob("vm-111-disk-0.hotclone-*.qcow2")))
+        self.assertFalse((ludus / "images").exists())
+        self.assertEqual(self.written[201]["disks"]["virtio0"], "ludus:201/vm-201-disk-0.qcow2")
+
+    def test_overlay_path_mismatch_creates_nothing(self):
+        plan = self.plan()
+        plan.scratch_storage = "ludus"
+
+        def pvesm_path(volume):
+            path = self.pvesm_path(volume)
+            return path.replace("/ludus/images/", "/ludus/vms/")
+
+        with mock.patch.object(qemu_instant.proxmox, "volume_path", side_effect=pvesm_path):
+            with self.assertRaisesRegex(CloneError, "Proxmox resolves ludus:201/vm-201-disk-0.qcow2 to"):
+                qemu_instant.clone_set(plan)
+        self.assertFalse((self.root / "ludus").exists())
+        self.assertEqual(self.qemu_img, [])
+        self.assertEqual(self.written, {})
+
+    def test_rollback_removes_overlay_dirs_it_created(self):
+        plan = self.plan()
+        plan.scratch_storage = "ludus"
+        (self.root / "ludus").mkdir()
+        with mock.patch.object(qemu_instant.pveconfig, "write_config", side_effect=OSError("pmxcfs")):
+            with self.assertRaisesRegex(CloneError, "pmxcfs"):
+                qemu_instant.clone_set(plan)
+        self.assertEqual(list((self.root / "ludus").iterdir()), [])
+
     def test_normalize_failure_is_a_warning(self):
         with mock.patch.object(
             qemu_instant.normalize, "run", side_effect=qemu_instant.normalize.NormalizeError("pool full")
@@ -310,12 +354,11 @@ class ThickLvmCloneTests(InstantCloneCase):
             {"node-name": "f-virtio0", "drv": "raw", "file": self.LV},
             {"node-name": "f-virtio1", "drv": "raw", "file": lv1},
         ]
-        paths = {"vm-storage:vm-111-disk-0": self.LV, "vm-storage:vm-111-disk-1": lv1}
+        self.paths.update({"vm-storage:vm-111-disk-0": self.LV, "vm-storage:vm-111-disk-1": lv1})
         sizes = {self.LV: 32 * self.GIB, lv1: 8 * self.GIB}
         self.states = []
         for patcher in (
             mock.patch.object(qemu_instant.pveconfig, "read_config", return_value=config),
-            mock.patch.object(qemu_instant.proxmox, "volume_path", side_effect=paths.__getitem__),
             mock.patch.object(qemu_instant.proxmox, "disk_format", return_value="raw"),
             mock.patch.object(qemu_instant.proxmox, "virtual_size", side_effect=sizes.__getitem__),
             mock.patch.object(qemu_instant.normalize, "run", side_effect=self.states.append),

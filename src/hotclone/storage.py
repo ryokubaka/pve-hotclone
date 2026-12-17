@@ -17,6 +17,7 @@ moves each VM back onto a native volume after the clone (``normalizes``).
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
@@ -30,6 +31,39 @@ INSTALLED_HELPER = Path("/usr/local/lib/hotclone/start-incoming.pl")
 REPO_HELPER = Path(__file__).resolve().parents[2] / "scripts" / "hotclone-start-incoming.pl"
 
 SNAPSHOT_CAPABLE_TYPES = {"dir", "cifs", "nfs", "lvmthin", "zfspool", "rbd", "btrfs"}
+
+
+def _images_subdir(cfg: dict[str, Any]) -> str:
+    """The directory under the storage path that holds VM disk images.
+
+    Proxmox uses ``content-dirs`` ``images`` when set, else ``images``
+    (``PVE::Storage::Plugin::get_subdir``). ``pvesh`` returns ``content-dirs``
+    as an object; ``storage.cfg`` writes it as ``images=vms,iso=iso``.
+    """
+    problem = _content_dirs_problem(cfg)
+    if problem:
+        raise HostError(f"storage {cfg.get('storage')!r}: {problem}")
+    return _configured_images_subdir(cfg)
+
+
+def _configured_images_subdir(cfg: dict[str, Any]) -> str:
+    raw = cfg.get("content-dirs")
+    if isinstance(raw, Mapping):
+        dirs = {str(key): str(value) for key, value in raw.items()}
+    else:
+        dirs = {}
+        for item in str(raw or "").split(","):
+            key, sep, value = item.partition("=")
+            if sep:
+                dirs[key.strip()] = value.strip()
+    return dirs.get("images", "images")
+
+
+def _content_dirs_problem(cfg: dict[str, Any]) -> str | None:
+    subdir = _configured_images_subdir(cfg)
+    if not subdir or subdir.startswith("/") or "\\" in subdir or ".." in subdir.split("/"):
+        return f"unsafe content-dirs images value {subdir!r}"
+    return None
 
 
 class StorageBackend:
@@ -57,7 +91,11 @@ class StorageBackend:
 
 
 class FileBackend(StorageBackend):
-    """A storage that holds image files under ``<path>/images/<vmid>/``."""
+    """A storage that holds image files under ``<path>/<images subdir>/<vmid>/``.
+
+    The images subdirectory is ``images`` unless the storage sets
+    ``content-dirs``.
+    """
 
     holds_overlay_files = True
 
@@ -67,10 +105,10 @@ class FileBackend(StorageBackend):
             return reason
         if not cfg.get("path"):
             return "has no path"
-        return None
+        return _content_dirs_problem(cfg)
 
     def overlay_dir(self, cfg: dict[str, Any], vmid: int) -> Path:
-        return Path(str(cfg["path"])) / "images" / str(vmid)
+        return Path(str(cfg["path"])) / _images_subdir(cfg) / str(vmid)
 
     def volume_id(self, storage: str, vmid: int, filename: str) -> str:
         return f"{storage}:{vmid}/{filename}"
@@ -92,11 +130,11 @@ class NetworkFileBackend(FileBackend):
     mount_root = Path("/mnt/pve")
 
     def unsupported_reason(self, cfg: dict[str, Any]) -> str | None:
-        return StorageBackend.unsupported_reason(self, cfg)
+        return StorageBackend.unsupported_reason(self, cfg) or _content_dirs_problem(cfg)
 
     def overlay_dir(self, cfg: dict[str, Any], vmid: int) -> Path:
         root = Path(str(cfg.get("path") or self.mount_root / str(cfg["storage"])))
-        return root / "images" / str(vmid)
+        return root / _images_subdir(cfg) / str(vmid)
 
 
 @dataclass
@@ -251,6 +289,22 @@ class OverlayLocation:
 
     def volume_id(self, vmid: int, filename: str) -> str:
         return self.backend.volume_id(self.storage, vmid, filename)
+
+    def overlay_path(self, vmid: int, filename: str) -> Path:
+        """Where overlay ``filename`` of ``vmid`` goes, as Proxmox resolves it.
+
+        The path must match ``pvesm path`` for the volume ID written to the VM
+        config, or the VM would not start; check before creating anything.
+        """
+        path = self.image_dir(vmid) / filename
+        volume = self.volume_id(vmid, filename)
+        resolved = Path(proxmox.volume_path(volume))
+        if resolved != path:
+            raise HostError(
+                f"storage {self.storage!r}: Proxmox resolves {volume} to {resolved}, "
+                f"not {path}; check the storage's path and content-dirs"
+            )
+        return path
 
 
 def _storage_tables() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:

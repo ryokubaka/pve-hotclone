@@ -213,3 +213,88 @@ class LvmBackendTests(unittest.TestCase):
 
     def test_lvm_source_needs_scratch(self):
         self.assertEqual(storage.scratch_location(None, "vm-storage").storage, "local")
+
+
+class ContentDirsTests(unittest.TestCase):
+    """``content-dirs`` moves VM disk images out of ``<path>/images``."""
+
+    BACKENDS = (
+        ("dir", storage.DirBackend(), {"storage": "local", "type": "dir", "path": "/var/lib/vz"}, "/var/lib/vz"),
+        ("cifs", storage.NetworkFileBackend(), {"storage": "ludus", "type": "cifs"}, "/mnt/pve/ludus"),
+    )
+
+    def cfg(self, base, content_dirs=None):
+        cfg = dict(base, content="images,iso")
+        if content_dirs is not None:
+            cfg["content-dirs"] = content_dirs
+        return cfg
+
+    def test_default_is_images(self):
+        for kind, backend, base, root in self.BACKENDS:
+            with self.subTest(kind):
+                cfg = self.cfg(base)
+                self.assertEqual(backend.overlay_dir(cfg, 800000), Path(root, "images", "800000"))
+                self.assertIsNone(backend.unsupported_reason(cfg))
+
+    def test_dict_and_string_forms(self):
+        forms = (
+            {"images": "vms", "iso": "iso"},
+            "images=vms,iso=iso",
+            " iso=iso , images=vms ",
+        )
+        for kind, backend, base, root in self.BACKENDS:
+            for form in forms:
+                with self.subTest(kind=kind, form=form):
+                    cfg = self.cfg(base, form)
+                    self.assertEqual(backend.overlay_dir(cfg, 800000), Path(root, "vms", "800000"))
+                    self.assertIsNone(backend.unsupported_reason(cfg))
+
+    def test_content_dirs_without_images_keeps_default(self):
+        for kind, backend, base, root in self.BACKENDS:
+            for form in ({"iso": "isos"}, "iso=isos", ""):
+                with self.subTest(kind=kind, form=form):
+                    cfg = self.cfg(base, form)
+                    self.assertEqual(backend.overlay_dir(cfg, 7), Path(root, "images", "7"))
+
+    def test_nested_subdir_is_allowed(self):
+        for kind, backend, base, root in self.BACKENDS:
+            with self.subTest(kind):
+                cfg = self.cfg(base, "images=pve/vms")
+                self.assertEqual(backend.overlay_dir(cfg, 7), Path(root, "pve", "vms", "7"))
+
+    def test_unsafe_values_are_rejected(self):
+        bad = ("/srv/vms", "..", "../vms", "vms/../../etc", "vm\\s", "")
+        for kind, backend, base, _ in self.BACKENDS:
+            for value in bad:
+                for form in ({"images": value}, f"images={value}"):
+                    with self.subTest(kind=kind, form=form):
+                        cfg = self.cfg(base, form)
+                        with self.assertRaisesRegex(HostError, "unsafe content-dirs images value"):
+                            backend.overlay_dir(cfg, 7)
+                        self.assertIn("unsafe content-dirs images value", backend.unsupported_reason(cfg))
+
+    def test_unsafe_value_makes_storage_unusable(self):
+        configs = [self.cfg(self.BACKENDS[1][2], {"images": "/etc"})]
+        statuses = [{"name": "ludus", "status": "active"}]
+        with mock.patch.object(storage.proxmox, "storage_config", return_value=configs), mock.patch.object(
+            storage.proxmox, "storage_status", return_value=statuses
+        ):
+            with self.assertRaisesRegex(HostError, "cannot be used for a live clone: unsafe content-dirs"):
+                storage.overlay_location("ludus")
+
+    def test_overlay_path_matches_pvesm_path(self):
+        location = storage.OverlayLocation(
+            "ludus", storage.NetworkFileBackend(), self.cfg(self.BACKENDS[1][2], "images=vms")
+        )
+        expected = "/mnt/pve/ludus/vms/800000/vm-800000-disk-0.qcow2"
+        with mock.patch.object(storage.proxmox, "volume_path", return_value=expected) as pvesm:
+            self.assertEqual(location.overlay_path(800000, "vm-800000-disk-0.qcow2"), Path(expected))
+        pvesm.assert_called_once_with("ludus:800000/vm-800000-disk-0.qcow2")
+
+    def test_overlay_path_refuses_a_path_proxmox_would_not_find(self):
+        location = storage.OverlayLocation("ludus", storage.NetworkFileBackend(), self.cfg(self.BACKENDS[1][2]))
+        with mock.patch.object(
+            storage.proxmox, "volume_path", return_value="/mnt/pve/ludus/vms/800000/vm-800000-disk-0.qcow2"
+        ):
+            with self.assertRaisesRegex(HostError, "Proxmox resolves ludus:800000/vm-800000-disk-0.qcow2 to"):
+                location.overlay_path(800000, "vm-800000-disk-0.qcow2")

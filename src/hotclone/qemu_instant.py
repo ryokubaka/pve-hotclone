@@ -202,6 +202,7 @@ def _prepare(plan: ClonePlan, prepared: list[PreparedClone]) -> None:
     """
     for target in plan.targets:
         created_paths: list[Path] = []
+        created_dirs: list[Path] = []
         pool_added = False
         try:
             source_config = pveconfig.read_config(target.source_vmid)
@@ -272,17 +273,17 @@ def _prepare(plan: ClonePlan, prepared: list[PreparedClone]) -> None:
                         )
 
                 filename = f"vm-{target.target_vmid}-disk-{index}.qcow2"
-                dest_path = disk_location.image_dir(target.target_vmid) / filename
-                _create_overlay(source_path, fmt, dest_path)
+                dest_path = disk_location.overlay_path(target.target_vmid, filename)
+                overlay_name = (
+                    f"vm-{target.source_vmid}-disk-{index}.hotclone-{stamp}-{token}.qcow2"
+                )
+                overlay_path = source_location.overlay_path(target.source_vmid, overlay_name)
+                created_dirs.extend(_create_overlay(source_path, fmt, dest_path))
                 created_paths.append(dest_path)
 
                 # The source overlay is created now so that the pause only has
                 # to open it (blockdev-snapshot-sync mode=existing).
-                overlay_name = (
-                    f"vm-{target.source_vmid}-disk-{index}.hotclone-{stamp}-{token}.qcow2"
-                )
-                overlay_path = source_location.image_dir(target.source_vmid) / overlay_name
-                _create_overlay(source_path, fmt, overlay_path)
+                created_dirs.extend(_create_overlay(source_path, fmt, overlay_path))
                 created_paths.append(overlay_path)
 
                 disks.append(
@@ -331,6 +332,11 @@ def _prepare(plan: ClonePlan, prepared: list[PreparedClone]) -> None:
                 proxmox.pool_remove(target.pool, target.target_vmid)
             for path in created_paths:
                 _unlink_quietly(path)
+            for directory in reversed(created_dirs):
+                try:
+                    directory.rmdir()
+                except OSError:
+                    pass
             config_path = pveconfig.config_path(target.target_vmid)
             if config_path.exists():
                 config_path.unlink()
@@ -577,7 +583,9 @@ def _disk_index(path: str, fallback: int) -> int:
     return fallback
 
 
-def _create_overlay(backing_path: str, backing_format: str, dest_path: Path) -> None:
+def _create_overlay(backing_path: str, backing_format: str, dest_path: Path) -> list[Path]:
+    """Create a qcow2 overlay; return the directories created for it, outermost first."""
+    created = [parent for parent in reversed(dest_path.parents) if not parent.exists()]
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     if dest_path.exists():
         dest_path.unlink()
@@ -594,6 +602,7 @@ def _create_overlay(backing_path: str, backing_format: str, dest_path: Path) -> 
             str(dest_path),
         ]
     )
+    return created
 
 
 def _unlink_quietly(path: Path) -> None:
